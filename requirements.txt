@@ -1,0 +1,6 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+httpx>=0.28
+ag-ui-protocol==1.0.0
+a2ui-agent-sdk==0.14.1
+pytest>=8

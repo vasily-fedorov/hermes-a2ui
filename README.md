@@ -1,0 +1,132 @@
+# AG-UI + A2UI адаптер для Hermes Agent
+
+Мост между OpenAI-совместимым API Hermes (`:8642`) и рендерером A2UI.
+Клиент присылает `RunAgentInput` (спецификация AG-UI) со своим каталогом
+компонентов, сервер собирает по нему системную инструкцию, гонит запрос в
+Hermes и отдаёт поток событий AG-UI: текст — обычными `TEXT_MESSAGE_*`,
+интерфейс — событиями `CUSTOM(name="a2ui")` с сообщениями A2UI v1.0.
+
+```
+рендерер ──POST /awp (RunAgentInput)──▶ адаптер ──/v1/chat/completions──▶ Hermes
+   ▲                                      │
+   └──── SSE: RUN_STARTED, TEXT_MESSAGE_*, CUSTOM(a2ui), RUN_FINISHED ───┘
+```
+
+## Что берётся из SDK, а что написано здесь
+
+| Задача | Откуда |
+|---|---|
+| Системная инструкция по каталогу | `a2ui.agent` → `processor.prompt_snippet` (44 КБ со JSON-схемой) |
+| Парсинг и валидация ответа модели | `processor.open_stream()` → `TextPart` / `A2uiPart` / `ErrorPart` |
+| Учёт surface между ходами | `processor.create_state()` → `RendererState` по `threadId` |
+| Типы и кодирование событий | `ag_ui.core` + `ag_ui.encoder.EventEncoder` |
+| Транспорт к Hermes | `hermes_client.py` (httpx, SSE) |
+
+Своих парсеров A2UI в проекте нет намеренно: сообщения валидируются схемой каталога.
+
+## Запуск
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp .env.example .env          # вписать HERMES_API_KEY (в Hermes это API_SERVER_KEY)
+.venv/bin/python main.py      # 127.0.0.1:8090
+```
+
+Проверка без модели (мок Hermes):
+
+```bash
+.venv/bin/python -m uvicorn mock_hermes:app --port 8643 &
+HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python main.py &
+.venv/bin/python test_agui_client.py --url http://127.0.0.1:8090/awp
+```
+
+Проверка на живом Hermes — то же без `HERMES_API_URL` и с ключом из `~/.hermes/.env`.
+
+## API
+
+`POST /awp` (alias `/ag-ui`), `Authorization: Bearer $A2UI_TOKEN` — если токен задан.
+
+```jsonc
+{
+  "threadId": "thr_1",
+  "runId": "run_1",
+  "messages": [{"id": "m1", "role": "user", "content": [{"type": "text", "text": "Покажи сводку по полю"}]}],
+  "state": {},
+  "context": [],
+  "tools": [],
+  "forwardedProps": {
+    "a2uiRendererCapabilities": {
+      "1.0": {
+        "supportedCatalogIds": ["https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"],
+        "inlineCatalogs": []
+      }
+    },
+    // клик в виджете — следующим run-ом
+    "a2uiAction": {"name": "submit", "surfaceId": "main", "sourceComponentId": "btn_save", "payload": {}}
+  }
+}
+```
+
+Каталог: по умолчанию официальный **basic v1.0** (18 компонентов, файл
+`catalogs/basic_v1.json`). Свой каталог можно прислать в `inlineCatalogs` —
+сервер стартует с `accepts_inline_catalogs=True`. Ключ `a2uiClientCapabilities`
+(v0.9) принимается как fallback, но каталог сервера — v1.0, поэтому v0.9-рендерер
+получит `RUN_ERROR`.
+
+## События
+
+| Событие AG-UI | Когда |
+|---|---|
+| `RUN_STARTED` / `RUN_FINISHED` | границы run |
+| `TEXT_MESSAGE_START/CONTENT/END` | текст модели вне блоков A2UI |
+| `CUSTOM{name:"a2ui", value:{version, createSurface|updateComponents|updateDataModel|deleteSurface}}` | на каждое A2UI-сообщение, по мере разбора потока |
+| `CUSTOM{name:"a2ui_error"}` | блок отклонён схемой (в лог, поток не рвётся) |
+| `TOOL_CALL_START/ARGS/END` | агент пошёл в инструмент |
+| `RUN_ERROR` | ошибка Hermes, `approval_required`, битый ввод |
+
+## Рендерер
+
+Референс-клиент — `web/` (Vite + React): `@a2ui/react@0.17.1` +
+`@a2ui/web_core@0.18.0` (каталог `@a2ui/web_core/catalogs/basic/v1`), транспорт —
+свой парсер SSE, ~150 строк.
+
+```bash
+cd web && npm install && npm run dev   # http://127.0.0.1:5173, прокси /awp -> :8090
+```
+
+Официальный shell-сэмпл A2UI (`samples/client/react/shell` из репозитория
+a2ui-project) работает по **A2A**, не по AG-UI: как готовый рендерер он не годится,
+пока не заменить ему транспорт на события `CUSTOM(a2ui)`.
+
+## Найдено при сборке (не очевидно из ТЗ)
+
+1. `a2ui` в Python — namespace-пакет без `__init__.py`: фасад импортируется как
+   `from a2ui.agent import ...`, а не `from a2ui import ...`.
+2. Версии: `ag-ui-protocol==1.0.0`, `a2ui-agent-sdk==0.14.1` (не «v1.0»).
+   В v1.0 возможности рендерера лежат в `a2uiRendererCapabilities` с ключом версии;
+   `a2uiClientCapabilities` — это v0.8/v0.9.
+3. Форматы ответа модели: `json` (по умолчанию) — массив сообщений в тегах
+   `<a2ui-json>`; `express` — DSL в тегах `<a2ui>`. Переключается `A2UI_FORMAT`.
+4. `createSurface` в v1.0 законно принимает `components` и `dataModel` прямо в себе —
+   это не ошибка модели, и разбивать сообщение на `updateComponents` не нужно.
+5. Системное сообщение Hermes **докладывает** инструкцию поверх своего SOUL
+   (`ephemeral_system_prompt`), а не заменяет её. Модель слышит и «строй A2UI»,
+   и «отвечай кратко, 🌀» — качество генерации надо мерить, а не предполагать.
+6. `session_id` в Hermes выводится из системного промпта и первого user-сообщения:
+   при смене каталога сессия другая. Поэтому история — из `RunAgentInput.messages`,
+   Hermes-сессию адаптер не использует.
+7. Ключ Hermes называется `API_SERVER_KEY` (в `~/.hermes/.env`), не `HERMES_API_KEY`.
+8. Поток Hermes несёт `tool_calls`, reasoning, status и `__approval__`. Диалога
+   approve в MVP нет: пришёл запрос подтверждения — отдаём `RUN_ERROR approval_required`.
+
+## Границы MVP
+
+Не сделано намеренно: сохранение сессий между рестартами, reattach к потоку,
+диалог approve инструментов, несколько каталогов одновременно, персональная
+авторизация к Hermes (адаптер ходит одним ключом).
+
+## Тесты
+
+```bash
+.venv/bin/python -m pytest -q          # юнит + e2e на моке
+```

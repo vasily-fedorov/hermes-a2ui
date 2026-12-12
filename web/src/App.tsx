@@ -1,0 +1,178 @@
+/**
+ * Референс-клиент: AG-UI поверх /awp -> A2UI-рендерер Google.
+ *
+ * Что делает:
+ *  1. шлёт RunAgentInput с каталогом basic v1.0 в forwardedProps;
+ *  2. читает SSE и раскладывает события AG-UI:
+ *       TEXT_MESSAGE_CONTENT -> текст в лог,
+ *       CUSTOM(name="a2ui")  -> processor.processMessages([message]),
+ *       RUN_ERROR            -> в лог ошибок;
+ *  3. рисует surface через <A2uiSurface>.
+ *
+ * Это не продуктовый UI, а проверка сервера: минимум кода, видно, что
+ * интерфейс реально построился.
+ */
+
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {A2uiSurface} from '@a2ui/react';
+import {MessageProcessor, type SurfaceModel} from '@a2ui/web_core';
+import {basicCatalog, injectBasicCatalogStyles} from '@a2ui/web_core/catalogs/basic/v1';
+
+const CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
+const TOKEN = (import.meta.env.VITE_A2UI_TOKEN as string) || '';
+
+injectBasicCatalogStyles();
+
+function newInput(threadId: string, runId: string, text: string, action?: unknown) {
+  const forwardedProps: Record<string, unknown> = {
+    a2uiRendererCapabilities: {
+      '1.0': {supportedCatalogIds: [CATALOG_ID], inlineCatalogs: []},
+    },
+  };
+  if (action) forwardedProps.a2uiAction = action;
+  return {
+    threadId,
+    runId,
+    messages: [{id: `msg_${runId}`, role: 'user', content: [{type: 'text', text}]}],
+    tools: [],
+    context: [],
+    state: {},
+    forwardedProps,
+  };
+}
+
+export function App() {
+  const threadId = useRef(`thr_${crypto.randomUUID().slice(0, 8)}`);
+  const [text, setText] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [prompt, setPrompt] = useState('Покажи карточку со сводкой по полю: пшеница, 120 га, всхожесть 87%');
+  const [surfaces, setSurfaces] = useState<SurfaceModel<any>[]>([]);
+  const sendRef = useRef<((text: string, action?: unknown) => Promise<void>) | null>(null);
+
+  const processor = useMemo(
+    () =>
+      new MessageProcessor([basicCatalog as any], (action) => {
+        // Клик в виджете: отправляем действие новым run-ом.
+        void sendRef.current?.('', action);
+      }),
+    [],
+  );
+
+  useEffect(() => {
+    const created = processor.onSurfaceCreated(surface => {
+      setSurfaces(prev => [...prev.filter(s => s.id !== surface.id), surface]);
+    });
+    const deleted = processor.onSurfaceDeleted(id => {
+      setSurfaces(prev => prev.filter(s => s.id !== id));
+    });
+    return () => {
+      created.unsubscribe();
+      deleted.unsubscribe();
+    };
+  }, [processor]);
+
+  const send = useCallback(
+    async (message: string, action?: unknown) => {
+      setBusy(true);
+      setError(null);
+      if (!action) setText('');
+      const runId = crypto.randomUUID().slice(0, 8);
+      const body = newInput(threadId.current, runId, message, action);
+      try {
+        const response = await fetch('/awp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            ...(TOKEN ? {Authorization: `Bearer ${TOKEN}`} : {}),
+          },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok || !response.body) {
+          throw new Error(`${response.status} ${await response.text()}`);
+        }
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let collected = '';
+        while (true) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream: true});
+          let index: number;
+          while ((index = buffer.indexOf('\n\n')) !== -1) {
+            const frame = buffer.slice(0, index);
+            buffer = buffer.slice(index + 2);
+            const line = frame.split('\n').find(l => l.startsWith('data:'));
+            if (!line) continue;
+            const event = JSON.parse(line.slice(5).trim());
+            switch (event.type) {
+              case 'TEXT_MESSAGE_CONTENT':
+                collected += event.delta || '';
+                setText(collected);
+                break;
+              case 'CUSTOM':
+                if (event.name === 'a2ui') {
+                  processor.processMessages([event.value]);
+                } else if (event.name === 'a2ui_error') {
+                  console.warn('A2UI-блок отклонён сервером', event.value);
+                }
+                break;
+              case 'RUN_ERROR':
+                setError(`${event.code}: ${event.message}`);
+                break;
+              default:
+                break;
+            }
+          }
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [processor],
+  );
+
+  useEffect(() => {
+    sendRef.current = send;
+  }, [send]);
+
+  return (
+    <div style={{fontFamily: 'system-ui, sans-serif', maxWidth: 860, margin: '0 auto', padding: 24}}>
+      <h1 style={{fontSize: 20, marginBottom: 4}}>A2UI reference client</h1>
+      <p style={{color: '#666', marginTop: 0, fontSize: 13}}>
+        thread {threadId.current} · каталог basic v1.0 · {surfaces.length} surface
+      </p>
+      <form
+        onSubmit={event => {
+          event.preventDefault();
+          if (prompt.trim()) void send(prompt.trim());
+        }}
+        style={{display: 'flex', gap: 8}}
+      >
+        <input
+          value={prompt}
+          onChange={event => setPrompt(event.target.value)}
+          style={{flex: 1, padding: 10, fontSize: 14, border: '1px solid #ccc', borderRadius: 8}}
+        />
+        <button type="submit" disabled={busy} style={{padding: '10px 18px', borderRadius: 8}}>
+          {busy ? '…' : 'Отправить'}
+        </button>
+      </form>
+      {error && (
+        <pre style={{background: '#fee', color: '#900', padding: 10, borderRadius: 8, whiteSpace: 'pre-wrap'}}>
+          {error}
+        </pre>
+      )}
+      {text && <p style={{whiteSpace: 'pre-wrap'}}>{text}</p>}
+      <div style={{display: 'grid', gap: 16}}>
+        {surfaces.map(surface => (
+          <A2uiSurface key={surface.id} surface={surface} />
+        ))}
+      </div>
+    </div>
+  );
+}

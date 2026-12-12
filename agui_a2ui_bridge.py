@@ -1,0 +1,252 @@
+"""Мост AG-UI -> A2UI -> Hermes.
+
+Здесь всё, что не про транспорт:
+  * разбор forwardedProps и возможностей рендерера (A2UI v1.0),
+  * генерация системной инструкции по каталогу через a2ui-agent-sdk,
+  * сборка messages для Hermes (system + история AG-UI + действие пользователя),
+  * хранение RendererState по threadId.
+
+Ни одного рукописного парсера A2UI: промпт, парсер и валидация берутся из SDK.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from a2ui.agent import (
+    A2uiGenerator,
+    A2uiRequestProcessor,
+    CatalogConfig,
+    read_renderer_capabilities,
+)
+from a2ui.inference_formats import DirectJsonFormatFactory, ExpressFormatFactory
+from a2ui.utils import RendererState
+
+log = logging.getLogger("a2ui.bridge")
+
+CATALOG_PATH = Path(
+    os.environ.get(
+        "A2UI_CATALOG_PATH",
+        str(Path(__file__).parent / "catalogs" / "basic_v1.json"),
+    )
+)
+CATALOG_ID = os.environ.get(
+    "A2UI_CATALOG_ID", "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+)
+# json — блоки JSON в <a2ui-json> (по умолчанию, так проще отлаживать и так ждёт ТЗ);
+# express — компактный DSL Google в <a2ui>, короче промпт и ответ модели.
+FORMAT = os.environ.get("A2UI_FORMAT", "json").strip().lower()
+_FORMAT_FACTORY = ExpressFormatFactory() if FORMAT == "express" else DirectJsonFormatFactory()
+
+# Один генератор на процесс: каталог читается с диска один раз, дальше кеш SDK.
+GENERATOR = A2uiGenerator(
+    catalogs=[CatalogConfig.from_path(str(CATALOG_PATH), protocol_version="1.0")],
+    accepts_inline_catalogs=True,
+    inference_format_factory=_FORMAT_FACTORY,
+)
+
+BASE_INSTRUCTION = (
+    "Ты — агент, который отвечает пользователю и, когда это уместно, строит "
+    "интерфейс на A2UI.\n"
+    "Правила:\n"
+    "1. Интерфейс строй строго по схеме каталога, которая идёт ниже: формат блока, "
+    "теги и порядок сообщений заданы там — не меняй их.\n"
+    "2. Обычный текст для человека пиши вне блоков разметки.\n"
+    "3. Не выдумывай компоненты, свойства и функции, которых нет в каталоге.\n"
+    "4. Если интерфейс уже показан пользователю — обновляй существующий surfaceId, "
+    "а не создавай новый.\n"
+    "5. Данные для виджетов держи в data model, а не в тексте сообщения.\n"
+)
+
+
+class BridgeError(Exception):
+    """Ошибка входных данных: клиент прислал не то, что мы умеем."""
+
+    def __init__(self, message: str, code: str = "invalid_request") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# ---------------------------------------------------------------- capabilities
+
+
+def _shape_capabilities(raw: Any) -> dict[str, Any]:
+    """Приводит forwardedProps к виду, который ждёт SDK.
+
+    v1.0: {"1.0": {"supportedCatalogIds": [...], "inlineCatalogs": [...]}}
+    Голый вход v0.8/0.9: {"supportedCatalogIds": [...]} — оборачиваем в "1.0",
+    потому что зарегистрированный каталог у нас v1.0.
+    """
+    if not isinstance(raw, dict) or not raw:
+        raise BridgeError(
+            "forwardedProps.a2uiRendererCapabilities обязателен: без каталога "
+            "рендерера нельзя построить инструкцию.",
+            code="no_capabilities",
+        )
+    if any(k in raw for k in ("supportedCatalogIds", "inlineCatalogs", "catalogs")):
+        return {"1.0": raw}
+    return raw
+
+
+def read_capabilities(forwarded_props: Any) -> dict[str, Any]:
+    if not isinstance(forwarded_props, dict):
+        raise BridgeError("forwardedProps должен быть объектом.", code="no_capabilities")
+    raw = forwarded_props.get("a2uiRendererCapabilities") or forwarded_props.get(
+        "a2uiClientCapabilities"
+    )
+    if raw is None:
+        raise BridgeError(
+            "В forwardedProps нет a2uiRendererCapabilities (v1.0) и "
+            "a2uiClientCapabilities (v0.9).",
+            code="no_capabilities",
+        )
+    shaped = _shape_capabilities(raw)
+    try:
+        caps = read_renderer_capabilities({"a2uiRendererCapabilities": shaped}, "1.0")
+    except Exception as exc:  # A2uiCatalogError / A2uiValidationError
+        raise BridgeError(f"Каталог рендерера не разобран: {exc}", code="bad_capabilities") from exc
+    if not caps:
+        raise BridgeError(
+            "В capabilities нет записи для версии 1.0.", code="bad_capabilities"
+        )
+    return caps
+
+
+# ------------------------------------------------------------------ thread state
+
+
+@dataclass
+class _Thread:
+    state: RendererState
+    lock: asyncio.Lock
+
+
+class ThreadRegistry:
+    """RendererState по threadId: SDK ведёт в нём учёт surface.
+
+    Живёт в памяти процесса: рестарт адаптера = рендерер должен прислать
+    surface заново. Для MVP приемлемо, в README это записано.
+    """
+
+    MAX_THREADS = 500
+
+    def __init__(self) -> None:
+        self._threads: dict[str, _Thread] = {}
+        self._guard = threading.Lock()
+
+    def processor(
+        self, thread_id: str, capabilities: dict[str, Any]
+    ) -> tuple[A2uiRequestProcessor, "_Thread"]:
+        with self._guard:
+            entry = self._threads.get(thread_id)
+            if entry is None:
+                if len(self._threads) >= self.MAX_THREADS:
+                    self._threads.pop(next(iter(self._threads)), None)
+                processor = GENERATOR.create_processor(capabilities)
+                entry = _Thread(state=processor.create_state(), lock=asyncio.Lock())
+                self._threads[thread_id] = entry
+                return processor, entry
+        try:
+            processor = GENERATOR.create_processor(capabilities, state=entry.state)
+        except Exception:
+            # Каталог сменился — старая state не годится, начинаем заново.
+            log.warning("thread %s: каталог сменился, state сброшен", thread_id)
+            processor = GENERATOR.create_processor(capabilities)
+            entry.state = processor.create_state()
+        return processor, entry
+
+
+# ---------------------------------------------------------------------- prompt
+
+
+def build_system_prompt(processor: A2uiRequestProcessor) -> str:
+    return f"{BASE_INSTRUCTION}\n{processor.prompt_snippet}"
+
+
+# -------------------------------------------------------------------- messages
+
+
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                chunks.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text") or part.get("content")
+                if isinstance(text, str):
+                    chunks.append(text)
+        return "\n".join(chunks)
+    return "" if content is None else str(content)
+
+
+def action_to_text(forwarded_props: Any) -> str | None:
+    """Действие пользователя в виджете -> отдельная user-реплика для модели."""
+    if not isinstance(forwarded_props, dict):
+        return None
+    action = (
+        forwarded_props.get("a2uiAction")
+        or forwarded_props.get("userAction")
+        or forwarded_props.get("action")
+    )
+    if not isinstance(action, dict) or not action:
+        return None
+    name = action.get("name") or action.get("actionName") or "action"
+    surface = action.get("surfaceId") or action.get("surface_id")
+    source = action.get("sourceComponentId") or action.get("componentId")
+    payload = action.get("payload") or action.get("context")
+    return (
+        "[Действие пользователя в интерфейсе]\n"
+        f"действие: {name}\n"
+        f"surfaceId: {surface or '-'}\n"
+        f"компонент: {source or '-'}\n"
+        f"payload: {payload if payload is not None else '-'}"
+    )
+
+
+def history_to_messages(agui_messages: list[Any], *, limit: int = 40) -> list[dict[str, str]]:
+    """AG-UI messages -> OpenAI messages.
+
+    system/developer отдаём пустыми: системную инструкцию задаёт адаптер.
+    tool превращаем в user-реплику, чтобы Hermes не искал tool_call_id,
+    которого в его сессии нет.
+    """
+    out: list[dict[str, str]] = []
+    for message in agui_messages[-limit:]:
+        data = message.model_dump() if hasattr(message, "model_dump") else dict(message)
+        role = (data.get("role") or "user").lower()
+        text = _content_to_text(data.get("content")).strip()
+        if not text:
+            continue
+        if role in ("system", "developer"):
+            continue
+        if role == "assistant":
+            out.append({"role": "assistant", "content": text})
+        elif role == "tool":
+            out.append({"role": "user", "content": f"[результат инструмента]\n{text}"})
+        else:
+            out.append({"role": "user", "content": text})
+    return out
+
+
+def build_hermes_messages(
+    processor: A2uiRequestProcessor,
+    agui_messages: list[Any],
+    forwarded_props: Any,
+) -> list[dict[str, str]]:
+    messages = [{"role": "system", "content": build_system_prompt(processor)}]
+    messages.extend(history_to_messages(agui_messages))
+    action = action_to_text(forwarded_props)
+    if action:
+        messages.append({"role": "user", "content": action})
+    if not any(m["role"] == "user" for m in messages):
+        raise BridgeError("В RunAgentInput нет ни одного пользовательского сообщения.")
+    return messages

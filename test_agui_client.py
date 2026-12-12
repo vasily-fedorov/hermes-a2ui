@@ -1,0 +1,140 @@
+"""Тестовый AG-UI клиент: отправляет RunAgentInput и печатает поток событий.
+
+Проверяет порядок событий и валидность A2UI-сообщений по нашей схеме:
+
+  RUN_STARTED -> [TEXT_MESSAGE_START -> TEXT_MESSAGE_CONTENT* -> TEXT_MESSAGE_END]
+              -> CUSTOM(name="a2ui") * N -> RUN_FINISHED
+
+Код возврата 0 — поток корректен, 1 — нет.
+
+Пример:
+  python test_agui_client.py --url http://127.0.0.1:8090/awp \
+      --token $A2UI_TOKEN --text "Покажи сводку по полю"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import uuid
+from typing import Any
+
+import httpx
+
+CATALOG_ID = os.environ.get(
+    "A2UI_CATALOG_ID", "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+)
+
+
+def build_input(text: str, thread_id: str, run_id: str, action: dict[str, Any] | None = None) -> dict[str, Any]:
+    forwarded: dict[str, Any] = {
+        "a2uiRendererCapabilities": {
+            "1.0": {
+                "supportedCatalogIds": [CATALOG_ID],
+                "inlineCatalogs": [],
+            }
+        }
+    }
+    if action:
+        forwarded["a2uiAction"] = action
+    return {
+        "threadId": thread_id,
+        "runId": run_id,
+        "state": {},
+        "messages": [
+            {
+                "id": f"msg_{uuid.uuid4().hex[:8]}",
+                "role": "user",
+                "content": [{"type": "text", "text": text}],
+            }
+        ],
+        "tools": [],
+        "context": [],
+        "forwardedProps": forwarded,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default=os.environ.get("A2UI_URL", "http://127.0.0.1:8090/awp"))
+    parser.add_argument("--token", default=os.environ.get("A2UI_TOKEN", ""))
+    parser.add_argument("--text", default="Покажи сводку по полю")
+    parser.add_argument("--thread", default="thr_" + uuid.uuid4().hex[:8])
+    parser.add_argument("--action", default="", help="JSON действия виджета")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    action = json.loads(args.action) if args.action else None
+    payload = build_input(args.text, args.thread, "run_" + uuid.uuid4().hex[:8], action)
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if args.token:
+        headers["Authorization"] = f"Bearer {args.token}"
+
+    errors: list[str] = []
+    seen: list[str] = []
+    text = ""
+    a2ui_messages: list[dict[str, Any]] = []
+    run_started = finished = False
+    text_open = False
+
+    with httpx.Client(timeout=httpx.Timeout(300.0, connect=10.0)) as client:
+        with client.stream("POST", args.url, json=payload, headers=headers) as response:
+            if response.status_code != 200:
+                print(f"HTTP {response.status_code}: {response.read().decode('utf-8', 'replace')[:500]}")
+                return 1
+            for line in response.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                event = json.loads(line[5:].strip())
+                kind = event.get("type")
+                seen.append(kind)
+                if args.verbose:
+                    print(json.dumps(event, ensure_ascii=False)[:400])
+                if kind == "RUN_STARTED":
+                    run_started = True
+                elif kind == "TEXT_MESSAGE_START":
+                    if text_open:
+                        errors.append("TEXT_MESSAGE_START дважды без END")
+                    text_open = True
+                elif kind == "TEXT_MESSAGE_CONTENT":
+                    if not text_open:
+                        errors.append("TEXT_MESSAGE_CONTENT без START")
+                    text += event.get("delta", "")
+                elif kind == "TEXT_MESSAGE_END":
+                    text_open = False
+                elif kind == "CUSTOM":
+                    if event.get("name") == "a2ui":
+                        a2ui_messages.append(event.get("value") or {})
+                    elif event.get("name") == "a2ui_error":
+                        errors.append(f"A2UI блок отклонён: {event.get('value')}")
+                elif kind == "RUN_ERROR":
+                    errors.append(f"RUN_ERROR {event.get('code')}: {event.get('message')}")
+                elif kind == "RUN_FINISHED":
+                    finished = True
+
+    if not run_started:
+        errors.append("нет RUN_STARTED")
+    if seen and seen[0] != "RUN_STARTED":
+        errors.append(f"первое событие {seen[0]}, ожидалось RUN_STARTED")
+    if not finished:
+        errors.append("нет RUN_FINISHED")
+
+    print(f"событий: {len(seen)}; текст: {text.strip()[:200]!r}")
+    print(f"A2UI-сообщений: {len(a2ui_messages)}; типы: {[list(m.keys() - {'version'}) for m in a2ui_messages]}")
+    if a2ui_messages:
+        first = a2ui_messages[0]
+        if "createSurface" not in first:
+            errors.append("первое A2UI-сообщение не createSurface")
+    if errors:
+        print("ОШИБКИ:")
+        for error in errors:
+            print(" -", error)
+        return 1
+    print("OK: порядок событий и A2UI-сообщения корректны")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
