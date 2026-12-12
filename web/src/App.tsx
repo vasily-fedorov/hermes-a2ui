@@ -19,12 +19,7 @@ import {MessageProcessor, type SurfaceModel} from '@a2ui/web_core';
 import {basicCatalog, injectBasicCatalogStyles} from '@a2ui/web_core/catalogs/basic/v1';
 
 const CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
-// Токен берём из фрагмента URL (#t=...) — фрагмент не уходит на сервер и не
-// попадает в логи; или из переменной сборки для локальной работы.
-const TOKEN =
-  new URLSearchParams(window.location.hash.replace(/^#/, '')).get('t') ||
-  (import.meta.env.VITE_A2UI_TOKEN as string) ||
-  '';
+const TOKEN_KEY = 'a2ui_token';
 
 injectBasicCatalogStyles();
 
@@ -48,6 +43,8 @@ function newInput(threadId: string, runId: string, text: string, action?: unknow
 
 export function App() {
   const threadId = useRef(`thr_${crypto.randomUUID().slice(0, 8)}`);
+  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || '');
+  const [tokenInput, setTokenInput] = useState('');
   const [text, setText] = useState('');
   const [status, setStatus] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -80,6 +77,10 @@ export function App() {
 
   const send = useCallback(
     async (message: string, action?: unknown) => {
+      if (!token) {
+        setError('нужен токен доступа');
+        return;
+      }
       setBusy(true);
       setError(null);
       if (!action) setText('');
@@ -92,10 +93,15 @@ export function App() {
           headers: {
             'Content-Type': 'application/json',
             Accept: 'text/event-stream',
-            ...(TOKEN ? {Authorization: `Bearer ${TOKEN}`} : {}),
+            ...(token ? {Authorization: `Bearer ${token}`} : {}),
           },
           body: JSON.stringify(body),
         });
+        if (response.status === 401) {
+          localStorage.removeItem(TOKEN_KEY);
+          setToken('');
+          throw new Error('токен не принят — введите заново');
+        }
         if (!response.ok || !response.body) {
           throw new Error(`${response.status} ${await response.text()}`);
         }
@@ -153,18 +159,74 @@ export function App() {
         setStatus('');
       }
     },
-    [processor],
+    [processor, token],
   );
 
   useEffect(() => {
     sendRef.current = send;
   }, [send]);
 
+  if (!token) {
+    return (
+      <div style={{fontFamily: 'system-ui, sans-serif', maxWidth: 420, margin: '12vh auto', padding: 24}}>
+        <h1 style={{fontSize: 20, marginBottom: 4}}>A2UI reference client</h1>
+        <p style={{color: '#666', marginTop: 0, fontSize: 13}}>
+          Введите токен доступа — его выдаёт владелец демо. Токен хранится в браузере и уходит
+          только на этот сервер.
+        </p>
+        <form
+          onSubmit={event => {
+            event.preventDefault();
+            const value = tokenInput.trim();
+            if (!value) return;
+            if (!/^[\x21-\x7E]+$/.test(value)) {
+              setError('токен — латинские буквы, цифры и символы без пробелов');
+              return;
+            }
+            localStorage.setItem(TOKEN_KEY, value);
+            setToken(value);
+            setTokenInput('');
+            setError(null);
+          }}
+          style={{display: 'flex', gap: 8}}
+        >
+          <input
+            type="password"
+            value={tokenInput}
+            onChange={event => setTokenInput(event.target.value)}
+            placeholder="токен"
+            autoFocus
+            style={{flex: 1, padding: 10, fontSize: 14, border: '1px solid #ccc', borderRadius: 8}}
+          />
+          <button type="submit" style={{padding: '10px 18px', borderRadius: 8}}>
+            Войти
+          </button>
+        </form>
+        {error && (
+          <pre style={{background: '#fee', color: '#900', padding: 10, borderRadius: 8, whiteSpace: 'pre-wrap'}}>
+            {error}
+          </pre>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div style={{fontFamily: 'system-ui, sans-serif', maxWidth: 860, margin: '0 auto', padding: 24}}>
       <h1 style={{fontSize: 20, marginBottom: 4}}>A2UI reference client</h1>
       <p style={{color: '#666', marginTop: 0, fontSize: 13}}>
-        thread {threadId.current} · каталог basic v1.0 · {surfaces.length} surface
+        thread {threadId.current} · каталог basic v1.0 · {surfaces.length} surface ·{' '}
+        <a
+          href="#"
+          onClick={event => {
+            event.preventDefault();
+            localStorage.removeItem(TOKEN_KEY);
+            setToken('');
+          }}
+          style={{color: '#666'}}
+        >
+          сменить токен
+        </a>
       </p>
       <form
         onSubmit={event => {
