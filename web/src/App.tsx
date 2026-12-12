@@ -19,7 +19,12 @@ import {MessageProcessor, type SurfaceModel} from '@a2ui/web_core';
 import {basicCatalog, injectBasicCatalogStyles} from '@a2ui/web_core/catalogs/basic/v1';
 
 const CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
-const TOKEN = (import.meta.env.VITE_A2UI_TOKEN as string) || '';
+// Токен берём из фрагмента URL (#t=...) — фрагмент не уходит на сервер и не
+// попадает в логи; или из переменной сборки для локальной работы.
+const TOKEN =
+  new URLSearchParams(window.location.hash.replace(/^#/, '')).get('t') ||
+  (import.meta.env.VITE_A2UI_TOKEN as string) ||
+  '';
 
 injectBasicCatalogStyles();
 
