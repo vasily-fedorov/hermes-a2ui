@@ -10,6 +10,7 @@ POST /awp  (alias: /ag-ui)  — RunAgentInput -> SSE с событиями AG-UI
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -135,7 +136,36 @@ async def _run(raw: dict[str, Any]) -> AsyncIterator[str]:
             stream = processor.open_stream(
                 wrapped=True, state=entry.state, after_rejected_block="continue"
             )
-            async for chunk in stream_chat(messages, model=A2UI_MODEL):
+            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+            async def pump() -> None:
+                try:
+                    async for event_name, payload in stream_chat(messages, model=A2UI_MODEL):
+                        await queue.put((event_name, payload))
+                except Exception as exc:  # noqa: BLE001 — ошибку отдаём в основной цикл
+                    await queue.put(("__error__", exc))
+                finally:
+                    await queue.put(("__done__", None))
+
+            pump_task = asyncio.create_task(pump())
+            while True:
+                try:
+                    event_name, chunk = await asyncio.wait_for(queue.get(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    # Агент молчит (думает или работает инструментом) — держим SSE
+                    # живым, иначе прокси и туннель рвут соединение по тишине.
+                    yield ": ping\n\n"
+                    continue
+                if event_name == "__done__":
+                    break
+                if event_name == "__error__":
+                    raise chunk
+                if event_name == "hermes.tool.progress":
+                    yield _sse(CustomEvent(name="tool_progress", value=chunk))
+                    continue
+                if event_name.startswith("hermes.status"):
+                    yield _sse(CustomEvent(name="status", value=chunk))
+                    continue
                 delta = delta_of(chunk)
                 if not delta:
                     if chunk.get("type") in ("approval_required", "approval.requested") or "approval" in chunk:
@@ -171,6 +201,7 @@ async def _run(raw: dict[str, Any]) -> AsyncIterator[str]:
             for part in stream.close():
                 for event in handle_part(part):
                     yield event
+            pump_task.cancel()
     except HermesError as exc:
         log.error("thread %s: Hermes API %s: %s", thread_id, exc.status, exc.body[:300])
         for event in close_text():

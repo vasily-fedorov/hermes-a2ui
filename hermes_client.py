@@ -42,8 +42,13 @@ async def stream_chat(
     messages: list[dict[str, str]],
     *,
     model: str | None = None,
-) -> AsyncIterator[dict[str, Any]]:
-    """Отдаёт чанки SSE: каждый yield — один распарсенный JSON-объект чанка."""
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """Отдаёт (event, payload): event = "" для обычного чанка chat.completions.
+
+    Hermes кроме чанков шлёт именованные события (hermes.tool.progress,
+    hermes.status) — без их разбора клиент видит мёртвый экран, пока агент
+    работает инструментом.
+    """
     url = DEFAULT_URL.rstrip("/") + "/v1/chat/completions"
     payload: dict[str, Any] = {"messages": messages, "stream": True}
     if model:
@@ -59,18 +64,30 @@ async def stream_chat(
             if response.status_code >= 400:
                 body = (await response.aread()).decode("utf-8", "replace")
                 raise HermesError(response.status_code, body)
+            event_name = ""
             async for line in response.aiter_lines():
-                if not line or not line.startswith("data:"):
+                if not line:
+                    event_name = ""
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                    continue
+                if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
-                if not data or data == "[DONE]":
-                    if data == "[DONE]":
-                        break
+                if data == "[DONE]":
+                    break
+                if not data:
                     continue
                 try:
-                    yield json.loads(data)
+                    parsed = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(parsed, dict):
+                    yield event_name, parsed
+                event_name = ""
 
 
 def delta_of(chunk: dict[str, Any]) -> dict[str, Any]:

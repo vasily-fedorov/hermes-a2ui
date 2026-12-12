@@ -49,6 +49,7 @@ function newInput(threadId: string, runId: string, text: string, action?: unknow
 export function App() {
   const threadId = useRef(`thr_${crypto.randomUUID().slice(0, 8)}`);
   const [text, setText] = useState('');
+  const [status, setStatus] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState('Покажи карточку со сводкой по полю: пшеница, 120 га, всхожесть 87%');
@@ -82,6 +83,7 @@ export function App() {
       setBusy(true);
       setError(null);
       if (!action) setText('');
+      setStatus('думаю…');
       const runId = crypto.randomUUID().slice(0, 8);
       const body = newInput(threadId.current, runId, message, action);
       try {
@@ -120,8 +122,20 @@ export function App() {
               case 'CUSTOM':
                 if (event.name === 'a2ui') {
                   processor.processMessages([event.value]);
+                } else if (event.name === 'tool_progress') {
+                  const progress = event.value || {};
+                  setStatus(
+                    progress.status === 'completed'
+                      ? 'думаю…'
+                      : `${progress.emoji || ''} ${progress.tool}: ${progress.label || ''}`.trim(),
+                  );
+                } else if (event.name === 'status') {
+                  const payload = event.value || {};
+                  setStatus(payload.text || payload.message || 'работаю…');
                 } else if (event.name === 'a2ui_error') {
-                  console.warn('A2UI-блок отклонён сервером', event.value);
+                  setError(
+                    `Блок интерфейса не прошёл валидацию: ${event.value?.message || 'ошибка схемы'}. Данные — текстом ниже.`,
+                  );
                 }
                 break;
               case 'RUN_ERROR':
@@ -136,6 +150,7 @@ export function App() {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         setBusy(false);
+        setStatus('');
       }
     },
     [processor],
@@ -171,6 +186,9 @@ export function App() {
         <pre style={{background: '#fee', color: '#900', padding: 10, borderRadius: 8, whiteSpace: 'pre-wrap'}}>
           {error}
         </pre>
+      )}
+      {status && (
+        <div style={{color: '#666', fontSize: 13, margin: '8px 0'}}>{status}</div>
       )}
       {text && <p style={{whiteSpace: 'pre-wrap'}}>{text}</p>}
       <div style={{display: 'grid', gap: 16}}>
