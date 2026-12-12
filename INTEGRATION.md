@@ -1,0 +1,154 @@
+# Как подключить свой клиент
+
+Сервер не знает, кто его клиент: любой HTTP-клиент, который умеет POST + читать SSE,
+получает тот же протокол. Контракт — AG-UI (`RunAgentInput` на вход, события на выход)
+плюс A2UI v1.0 в `CUSTOM`-событиях. Рендерер может быть любой: React, Lit, Angular,
+Flutter или своя отрисовка — ему нужны только сообщения A2UI.
+
+## 1. Транспорт
+
+```
+POST https://<host>/awp
+Authorization: Bearer <A2UI_TOKEN>
+Content-Type: application/json
+Accept: text/event-stream
+```
+
+Ответ — `text/event-stream`. Строки `:` (например `: ping`) — keepalive, их можно
+игнорировать. Тело запроса — `RunAgentInput`:
+
+```json
+{
+  "threadId": "thr_1",
+  "runId": "run_1",
+  "messages": [
+    {"id": "m1", "role": "user", "content": [{"type": "text", "text": "покажи карточку поля"}]}
+  ],
+  "state": {},
+  "context": [],
+  "tools": [],
+  "forwardedProps": {
+    "a2uiRendererCapabilities": {
+      "1.0": {
+        "supportedCatalogIds": ["https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"],
+        "inlineCatalogs": []
+      }
+    }
+  }
+}
+```
+
+`threadId` — идентификатор диалога: состояние поверхностей и история привязаны к нему.
+`runId` — идентификатор одного запуска, любой уникальный.
+
+### Свой каталог компонентов
+
+Если рисуете не basic-набор, пришлите каталог в `inlineCatalogs` (документ каталога
+целиком, тот же формат, что в `catalogs/basic_v1.json`) и его `catalogId` в
+`supportedCatalogIds`. Сервер стартует с `accepts_inline_catalogs=True`, модель получит
+схему именно вашего каталога, валидация пойдёт по ней же.
+
+## 2. События
+
+| Событие | Что делать клиенту |
+|---|---|
+| `RUN_STARTED` | создать сообщение ассистента, запомнить `threadId`/`runId` |
+| `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT{delta}` / `TEXT_MESSAGE_END` | копить и показывать текст |
+| `CUSTOM{name:"a2ui", value:{version, createSurface\|updateComponents\|updateDataModel\|deleteSurface}}` | отдать в обработчик сообщений A2UI |
+| `CUSTOM{name:"a2ui_reset"}` | почистить все поверхности перед восстановлением |
+| `CUSTOM{name:"a2ui_error", value:{message}}` | показать, что блок не прошёл схему |
+| `CUSTOM{name:"retry"}` | сервер переспрашивает модель, показать «пересобираю» |
+| `CUSTOM{name:"tool_progress", value:{tool,label,status}}` | показать, чем занят агент |
+| `CUSTOM{name:"status", value:{...}}` | служебный статус Hermes |
+| `TOOL_CALL_START/ARGS/END` | обычные вызовы инструментов |
+| `RUN_FINISHED` | закрыть сообщение |
+| `RUN_ERROR{code,message}` | показать ошибку (`no_capabilities`, `approval_required`, `hermes_401`, …) |
+
+## 3. Действие пользователя (клик в виджете)
+
+Виджет возвращает действие вида `{name, surfaceId, sourceComponentId, payload}`.
+Клиент отправляет **новый** `POST /awp` с тем же `threadId` и:
+
+```json
+"forwardedProps": {
+  "a2uiRendererCapabilities": { "1.0": { "supportedCatalogIds": ["..."] } },
+  "a2uiAction": {"name": "open_field", "surfaceId": "main", "sourceComponentId": "btn_1", "payload": {"fieldId": "..."}}
+}
+```
+
+`messages` можно оставить прежними — сервер добавит действие отдельной репликой.
+
+## 4. Минимальный клиент (TypeScript, без фреймворка)
+
+```ts
+const CATALOG = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
+
+async function run(threadId: string, text: string, action?: unknown) {
+  const res = await fetch('/awp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      threadId, runId: crypto.randomUUID(),
+      messages: [{id: crypto.randomUUID(), role: 'user', content: [{type: 'text', text}]}],
+      forwardedProps: {
+        a2uiRendererCapabilities: {'1.0': {supportedCatalogIds: [CATALOG], inlineCatalogs: []}},
+        ...(action ? {a2uiAction: action} : {}),
+      },
+    }),
+  });
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, {stream: true});
+    let i;
+    while ((i = buffer.indexOf('\n\n')) !== -1) {
+      const frame = buffer.slice(0, i);
+      buffer = buffer.slice(i + 2);
+      const line = frame.split('\n').find(l => l.startsWith('data:'));
+      if (!line) continue;
+      const event = JSON.parse(line.slice(5));
+      if (event.type === 'TEXT_MESSAGE_CONTENT') appendText(event.delta);
+      else if (event.type === 'CUSTOM' && event.name === 'a2ui') a2ui.processMessages([event.value]);
+      else if (event.type === 'RUN_ERROR') showError(event.code, event.message);
+    }
+  }
+}
+```
+
+`a2ui` здесь — `MessageProcessor` из `@a2ui/web_core` с каталогом
+`@a2ui/web_core/catalogs/basic/v1`. Полный рабочий пример — `web/src/App.tsx`.
+
+## 5. Python-клиент для проверки
+
+```python
+import json, httpx
+
+body = {"threadId": "t1", "runId": "r1",
+        "messages": [{"id": "m1", "role": "user", "content": "покажи карточку"}],
+        "forwardedProps": {"a2uiRendererCapabilities": {"1.0": {"supportedCatalogIds": [CATALOG]}}}}
+with httpx.stream("POST", "http://127.0.0.1:8090/awp", json=body,
+                  headers={"Authorization": f"Bearer {token}"}) as r:
+    for line in r.iter_lines():
+        if line.startswith("data:"):
+            print(json.loads(line[5:]))
+```
+
+Готовый скрипт с проверкой порядка событий — `test_agui_client.py`.
+
+## 6. Что важно знать
+
+1. **Один запуск на поток.** Запросы к Hermes сериализуются: второй `POST` с тем же
+   `threadId` ждёт завершения первого.
+2. **Состояние поверхностей** живёт в памяти сервера и в `A2UI_STATE_DIR`; после
+   рестарта клиент получает `a2ui_reset` и восстановленные `a2ui`.
+3. **История** — из `messages` запроса; сервер не хранит переписку.
+4. **Токен один на сервер.** Отдельные токены под клиентов пока не заведены.
+5. **Таймауты.** Тишина до 8 секунд закрывается `: ping`; долгие инструменты дают
+   `tool_progress`, а не разрыв.

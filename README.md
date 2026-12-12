@@ -100,6 +100,8 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python mai
    `a2ui_retries_total`, `a2ui_replay_total`, суммы `a2ui_first_surface_seconds`
    и `a2ui_run_seconds`.
 
+Как подключить свой клиент (контракт, события, минимальный SDK-пример) — `INTEGRATION.md`.
+
 ## Доступ
 
 `A2UI_TOKEN` задаётся на сервере; клиент спрашивает его при первом открытии страницы
