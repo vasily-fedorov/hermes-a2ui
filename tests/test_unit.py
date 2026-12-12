@@ -93,3 +93,22 @@ def test_build_messages_requires_user():
     processor = GENERATOR.create_processor(caps)
     with pytest.raises(BridgeError):
         build_hermes_messages(processor, [Msg("assistant", "только ответ")], {})
+
+
+def test_resolve_thread_by_token(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "THREAD_KEY_MODE", "token")
+    key_a = main.resolve_thread("thr_1", "secret-token")
+    key_b = main.resolve_thread("thr_2", "secret-token")
+    assert key_a == key_b
+    assert key_a.startswith("tok-")
+    assert main.resolve_thread("thr_1", "other") != key_a
+
+
+def test_resolve_thread_by_client(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "THREAD_KEY_MODE", "client")
+    assert main.resolve_thread("thr_1", "secret") == "thr_1"
+    assert main.resolve_thread("", None) == "anon"

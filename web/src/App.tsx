@@ -23,13 +23,14 @@ const TOKEN_KEY = 'a2ui_token';
 
 injectBasicCatalogStyles();
 
-function newInput(threadId: string, runId: string, text: string, action?: unknown) {
+function newInput(threadId: string, runId: string, text: string, action?: unknown, replay = false) {
   const forwardedProps: Record<string, unknown> = {
     a2uiRendererCapabilities: {
       '1.0': {supportedCatalogIds: [CATALOG_ID], inlineCatalogs: []},
     },
   };
   if (action) forwardedProps.a2uiAction = action;
+  if (replay) forwardedProps.a2uiReplay = true;
   return {
     threadId,
     runId,
@@ -51,6 +52,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState('Покажи карточку со сводкой по полю: пшеница, 120 га, всхожесть 87%');
   const [surfaces, setSurfaces] = useState<SurfaceModel<any>[]>([]);
+  const [thread, setThread] = useState(threadId.current);
   const sendRef = useRef<((text: string, action?: unknown) => Promise<void>) | null>(null);
 
   const processor = useMemo(
@@ -86,7 +88,7 @@ export function App() {
       if (!action) setText('');
       setStatus('думаю…');
       const runId = crypto.randomUUID().slice(0, 8);
-      const body = newInput(threadId.current, runId, message, action);
+      const body = newInput(threadId.current, runId, message, action, surfaces.length === 0);
       try {
         const response = await fetch('/awp', {
           method: 'POST',
@@ -121,6 +123,9 @@ export function App() {
             if (!line) continue;
             const event = JSON.parse(line.slice(5).trim());
             switch (event.type) {
+              case 'RUN_STARTED':
+                if (event.threadId) setThread(event.threadId);
+                break;
               case 'TEXT_MESSAGE_CONTENT':
                 collected += event.delta || '';
                 setText(collected);
@@ -222,7 +227,7 @@ export function App() {
     <div style={{fontFamily: 'system-ui, sans-serif', maxWidth: 860, margin: '0 auto', padding: 24}}>
       <h1 style={{fontSize: 20, marginBottom: 4}}>A2UI reference client</h1>
       <p style={{color: '#666', marginTop: 0, fontSize: 13}}>
-        thread {threadId.current} · каталог basic v1.0 · {surfaces.length} surface ·{' '}
+        thread {thread} · каталог basic v1.0 · {surfaces.length} surface ·{' '}
         <a
           href="#"
           onClick={event => {

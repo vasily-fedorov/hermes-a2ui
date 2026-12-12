@@ -11,6 +11,7 @@ POST /awp  (alias: /ag-ui)  — RunAgentInput -> SSE с событиями AG-UI
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -62,6 +63,9 @@ RETRY_ON_INVALID = os.environ.get("A2UI_RETRY", "1").strip() != "0"
 # Продолжать сессию Hermes по X-Hermes-Session-Id (история живёт в state.db Hermes).
 USE_HERMES_SESSION = os.environ.get("A2UI_HERMES_SESSION", "1").strip() != "0"
 SESSION_PREFIX = os.environ.get("A2UI_SESSION_PREFIX", "a2ui-")
+# По какому ключу считать поток: "token" — один токен = одна сессия (клиент не плодит
+# новые при перезагрузке), "client" — как прислал клиент в threadId.
+THREAD_KEY_MODE = os.environ.get("A2UI_THREAD_KEY", "token").strip().lower()
 
 app = FastAPI(title="AG-UI + A2UI adapter for Hermes Agent", version="0.2.0")
 REGISTRY = ThreadRegistry()
@@ -78,6 +82,13 @@ def _check_token(authorization: str | None) -> None:
 
 def _sse(event: Any) -> str:
     return ENCODER.encode(event)
+
+
+def resolve_thread(thread_id: str, token: str | None) -> str:
+    """Ключ потока: по токену (один токен = одна сессия) или как дал клиент."""
+    if THREAD_KEY_MODE == "token" and token:
+        return "tok-" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+    return thread_id or "anon"
 
 
 async def _attempt(
@@ -206,17 +217,23 @@ async def _attempt(
             yield _sse(ToolCallEndEvent(tool_call_id=call["id"]))
 
 
-def _replay_events(processor: Any, entry: Any, thread_id: str) -> list[str]:
-    """Восстанавливает state из хранилища и отдаёт сохранённые surface заново."""
+def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str], Any]:
+    """Восстанавливает поверхности из хранилища в отдельном состоянии.
+
+    Парсим в новую `RendererState`: в живом состоянии поверхности уже есть, и
+    повторное применение упало бы с «surface already exists». Живое состояние
+    подменяем только когда поток новый (после рестарта адаптера).
+    """
     stored = STORE.load(thread_id)
     raws = stored.get("raw") or []
     if not raws:
-        return []
+        return [], None
+    fresh = processor.create_state()
     events: list[str] = []
     restored = 0
     for raw in raws:
         try:
-            parts = processor.parse_response(raw, True, state=entry.state)
+            parts = processor.parse_response(raw, True, state=fresh)
         except Exception as exc:  # noqa: BLE001 — битый сохранённый ответ пропускаем
             log.info("thread %s: сохранённый ответ пропущен: %s", thread_id, exc)
             continue
@@ -229,10 +246,10 @@ def _replay_events(processor: Any, entry: Any, thread_id: str) -> list[str]:
     if restored:
         log.info("thread %s: восстановлено A2UI-сообщений: %s", thread_id, restored)
         METRICS.inc("a2ui_replay_total")
-    return events
+    return events, (fresh if restored else None)
 
 
-async def _run(raw: dict[str, Any]) -> AsyncIterator[str]:
+async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[str]:
     """Один run: входной RunAgentInput -> поток SSE-строк."""
     started = time.monotonic()
     try:
@@ -242,11 +259,13 @@ async def _run(raw: dict[str, Any]) -> AsyncIterator[str]:
         yield _sse(RunErrorEvent(message=f"RunAgentInput не прошёл валидацию: {exc.errors()[:2]}", code="invalid_request"))
         return
 
-    thread_id, run_id = run_input.thread_id, run_input.run_id
+    run_id = run_input.run_id
+    thread_id = resolve_thread(run_input.thread_id, token)
     yield _sse(RunStartedEvent(thread_id=thread_id, run_id=run_id))
     METRICS.inc("a2ui_runs_total")
 
     forwarded = raw.get("forwardedProps")
+    replay_requested = bool(isinstance(forwarded, dict) and forwarded.get("a2uiReplay"))
     try:
         capabilities = read_capabilities(forwarded)
         processor, entry, created = REGISTRY.processor(thread_id, capabilities)
@@ -269,12 +288,14 @@ async def _run(raw: dict[str, Any]) -> AsyncIterator[str]:
     first_surface_at: float | None = None
     try:
         async with entry.lock:
-            if created:
-                replay = _replay_events(processor, entry, thread_id)
+            if created or replay_requested:
+                replay, fresh_state = _replay_events(processor, entry, thread_id)
                 if replay:
                     yield _sse(CustomEvent(name="a2ui_reset", value={}))
                     for event in replay:
                         yield event
+                if created and fresh_state is not None:
+                    entry.state = fresh_state
             for index in range(attempts):
                 outcome: dict[str, Any] = {"a2ui": 0, "rejected": 0, "error": None, "text": "", "first_surface_at": None}
                 message_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -330,6 +351,7 @@ async def _run(raw: dict[str, Any]) -> AsyncIterator[str]:
 
 async def _endpoint(request: Request, authorization: str | None) -> StreamingResponse:
     _check_token(authorization)
+    token = authorization.split()[-1] if authorization else None
     try:
         body = await request.json()
     except json.JSONDecodeError as exc:
@@ -337,7 +359,7 @@ async def _endpoint(request: Request, authorization: str | None) -> StreamingRes
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="тело должно быть объектом RunAgentInput")
     return StreamingResponse(
-        _run(body),
+        _run(body, token),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -368,6 +390,8 @@ async def health() -> dict[str, Any]:
         "model": A2UI_MODEL or "hermes-default",
         "auth": bool(A2UI_TOKEN),
         "retry": RETRY_ON_INVALID,
+        "thread_key": THREAD_KEY_MODE,
+        "hermes_session": USE_HERMES_SESSION,
     }
 
 
