@@ -1,20 +1,21 @@
 """E2E на моке: мок Hermes + адаптер + тестовый клиент.
 
-Проверяет порядок событий RUN_STARTED -> TEXT_* / CUSTOM(a2ui) -> RUN_FINISHED
-без вызовов реальной модели.
+Проверяет порядок событий RUN_STARTED -> TEXT_* / CUSTOM(a2ui) -> RUN_FINISHED,
+автоповтор после отклонённого блока и восстановление surface из хранилища.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = sys.executable
@@ -38,32 +39,32 @@ def _wait(url: str, timeout: float = 25.0) -> None:
     raise RuntimeError(f"{url} не поднялся")
 
 
-@pytest.fixture(scope="module")
-def servers():
+@contextmanager
+def _servers(mock_mode: str, state_dir: str):
     hermes_port = _free_port()
     adapter_port = _free_port()
-    env = {**os.environ, "MOCK_MODE": "text_and_ui", "MOCK_API_KEY": "testkey"}
     mock = subprocess.Popen(
         [PY, "-m", "uvicorn", "mock_hermes:app", "--host", "127.0.0.1", "--port", str(hermes_port), "--log-level", "warning"],
         cwd=ROOT,
-        env=env,
+        env={**os.environ, "MOCK_MODE": mock_mode, "MOCK_API_KEY": "testkey"},
     )
-    adapter_env = {
-        **os.environ,
-        "HERMES_API_URL": f"http://127.0.0.1:{hermes_port}",
-        "HERMES_API_KEY": "testkey",
-        "A2UI_TOKEN": "",
-        "LOG_LEVEL": "WARNING",
-    }
     adapter = subprocess.Popen(
         [PY, "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", str(adapter_port), "--log-level", "warning"],
         cwd=ROOT,
-        env=adapter_env,
+        env={
+            **os.environ,
+            "HERMES_API_URL": f"http://127.0.0.1:{hermes_port}",
+            "HERMES_API_KEY": "testkey",
+            "A2UI_TOKEN": "",
+            "A2UI_RETRY": "1",
+            "A2UI_STATE_DIR": state_dir,
+            "LOG_LEVEL": "WARNING",
+        },
     )
     try:
         _wait(f"http://127.0.0.1:{hermes_port}/docs")
         _wait(f"http://127.0.0.1:{adapter_port}/health")
-        yield f"http://127.0.0.1:{adapter_port}/awp"
+        yield f"http://127.0.0.1:{adapter_port}"
     finally:
         for process in (adapter, mock):
             process.terminate()
@@ -73,22 +74,63 @@ def servers():
                 process.kill()
 
 
-def test_stream_order(servers):
-    result = subprocess.run(
-        [PY, "test_agui_client.py", "--url", servers],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "A2UI-сообщений: 12" in result.stdout
-    assert "OK: порядок событий" in result.stdout
+def _body(thread: str = "thr_e2e") -> dict:
+    from test_agui_client import build_input
+
+    return build_input("Покажи сводку по полю", thread, "run_e2e")
 
 
-def test_missing_capabilities_yields_run_error(servers):
-    body = {"threadId": "t", "runId": "r", "messages": [{"id": "m", "role": "user", "content": "привет"}]}
-    with httpx.stream("POST", servers, json=body, timeout=30) as response:
-        events = [line for line in response.iter_lines() if line.startswith("data:")]
-    assert any('"RUN_ERROR"' in e for e in events), events
-    assert any("no_capabilities" in e for e in events), events
+def _events(base: str, body: dict) -> list[dict]:
+    events: list[dict] = []
+    with httpx.stream("POST", base + "/awp", json=body, timeout=90) as response:
+        for line in response.iter_lines():
+            if line.startswith("data:"):
+                events.append(json.loads(line[5:].strip()))
+    return events
+
+
+def _customs(events: list[dict]) -> list[str]:
+    return [e.get("name", "") for e in events if e.get("type") == "CUSTOM"]
+
+
+def test_stream_order(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        result = subprocess.run(
+            [PY, "test_agui_client.py", "--url", f"{base}/awp"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "A2UI-сообщений: 12" in result.stdout
+        assert "OK: порядок событий" in result.stdout
+
+
+def test_missing_capabilities_yields_run_error(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        body = {"threadId": "t", "runId": "r", "messages": [{"id": "m", "role": "user", "content": "привет"}]}
+        events = _events(base, body)
+        assert any(e.get("type") == "RUN_ERROR" for e in events)
+        assert any(e.get("code") == "no_capabilities" for e in events)
+
+
+def test_retry_after_invalid_block(tmp_path):
+    with _servers("invalid_once", str(tmp_path)) as base:
+        events = _events(base, _body("thr_retry"))
+        names = _customs(events)
+        assert "a2ui_error" in names, names
+        assert "retry" in names, names
+        assert "a2ui" in names, names  # повтор собрал интерфейс
+        assert events[-1].get("type") == "RUN_FINISHED"
+
+
+def test_surface_restored_from_store(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        first = _events(base, _body("thr_persist"))
+        assert "a2ui" in _customs(first)
+    with _servers("text_and_ui", str(tmp_path)) as base2:
+        second = _events(base2, _body("thr_persist"))
+        names = _customs(second)
+        assert "a2ui_reset" in names, names
+        assert "a2ui" in names, names

@@ -144,7 +144,8 @@ class ThreadRegistry:
 
     def processor(
         self, thread_id: str, capabilities: dict[str, Any]
-    ) -> tuple[A2uiRequestProcessor, "_Thread"]:
+    ) -> tuple[A2uiRequestProcessor, "_Thread", bool]:
+        """Возвращает (процессор, запись потока, создан_ли_сейчас)."""
         with self._guard:
             entry = self._threads.get(thread_id)
             if entry is None:
@@ -153,7 +154,7 @@ class ThreadRegistry:
                 processor = GENERATOR.create_processor(capabilities)
                 entry = _Thread(state=processor.create_state(), lock=asyncio.Lock())
                 self._threads[thread_id] = entry
-                return processor, entry
+                return processor, entry, True
         try:
             processor = GENERATOR.create_processor(capabilities, state=entry.state)
         except Exception:
@@ -161,7 +162,8 @@ class ThreadRegistry:
             log.warning("thread %s: каталог сменился, state сброшен", thread_id)
             processor = GENERATOR.create_processor(capabilities)
             entry.state = processor.create_state()
-        return processor, entry
+            return processor, entry, True
+        return processor, entry, False
 
 
 # ---------------------------------------------------------------------- prompt

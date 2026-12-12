@@ -81,8 +81,24 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python mai
 | `TEXT_MESSAGE_START/CONTENT/END` | текст модели вне блоков A2UI |
 | `CUSTOM{name:"a2ui", value:{version, createSurface|updateComponents|updateDataModel|deleteSurface}}` | на каждое A2UI-сообщение, по мере разбора потока |
 | `CUSTOM{name:"a2ui_error"}` | блок отклонён схемой (в лог, поток не рвётся) |
+| `CUSTOM{name:"retry"}` | автоповтор после отклонённого блока |
+| `CUSTOM{name:"a2ui_reset"}` | поток восстановлен из хранилища: клиент должен очистить поверхности |
 | `TOOL_CALL_START/ARGS/END` | агент пошёл в инструмент |
 | `RUN_ERROR` | ошибка Hermes, `approval_required`, битый ввод |
+
+## Надёжность и состояние
+
+1. **Автоповтор.** Если модель выдала блок, схема его отклонила и валидного интерфейса
+   в ответе не было — адаптер один раз переспрашивает агента с текстом ошибки
+   («ссылки children указывают на несуществующие id», «JSON неполный»). Выключается `A2UI_RETRY=0`.
+2. **Персистентность surface.** Последние ответы по каждому `threadId` пишутся в
+   `A2UI_STATE_DIR` (5 штук на поток, до 300 потоков, 14 дней). После рестарта адаптера
+   состояние восстанавливается прогоном сохранённых ответов через тот же парсер, а клиент
+   получает `a2ui_reset` и сообщения `a2ui` заново. Файлы локальные, в контейнере.
+3. **Метрики.** `GET /metrics` в формате Prometheus: `a2ui_runs_total`,
+   `a2ui_run_errors_total`, `a2ui_a2ui_messages_total`, `a2ui_rejected_total`,
+   `a2ui_retries_total`, `a2ui_replay_total`, суммы `a2ui_first_surface_seconds`
+   и `a2ui_run_seconds`.
 
 ## Доступ
 
@@ -96,7 +112,9 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python mai
 
 Референс-клиент — `web/` (Vite + React): `@a2ui/react@0.17.1` +
 `@a2ui/web_core@0.18.0` (каталог `@a2ui/web_core/catalogs/basic/v1`), транспорт —
-свой парсер SSE, ~150 строк.
+свой парсер SSE, ~180 строк. Собранный клиент адаптер отдаёт сам по `/`
+(`npm run build` в `web/`, путь меняется через `A2UI_WEB_DIR`) — один процесс,
+один порт, без dev-сервера в цепочке.
 
 ```bash
 cd web && npm install && npm run dev   # http://127.0.0.1:5173, прокси /awp -> :8090

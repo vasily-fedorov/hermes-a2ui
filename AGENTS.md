@@ -38,5 +38,13 @@ cp .env.example .env
 ## Тесты
 
 `tests/test_unit.py` — разбор capabilities, история, действие виджета.
-`tests/test_e2e.py` — мок Hermes + адаптер + `test_agui_client.py`, проверяет
-порядок `RUN_STARTED → TEXT_* / CUSTOM(a2ui) → RUN_FINISHED`.
+`tests/test_store.py` — хранилище потоков и метрики.
+`tests/test_e2e.py` — мок Hermes + адаптер: порядок `RUN_STARTED → TEXT_* / CUSTOM(a2ui)
+→ RUN_FINISHED`, автоповтор после отклонённого блока, восстановление surface после рестарта.
+
+## Надёжность (v0.2)
+
+1. `A2UI_RETRY=1` — один автоповтор с текстом ошибки валидатора, если интерфейс не собрался.
+2. `A2UI_STATE_DIR` — последние 5 ответов на поток; после рестарта состояние восстанавливается
+   через тот же парсер, клиенту уходит `a2ui_reset` и сообщения `a2ui` заново.
+3. `GET /metrics` — Prometheus: запуски, ошибки, отклонённые блоки, ретраи, время до первой surface.

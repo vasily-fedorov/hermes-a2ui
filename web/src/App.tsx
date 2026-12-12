@@ -138,6 +138,13 @@ export function App() {
                 } else if (event.name === 'status') {
                   const payload = event.value || {};
                   setStatus(payload.text || payload.message || 'работаю…');
+                } else if (event.name === 'retry') {
+                  setStatus('пересобираю интерфейс…');
+                } else if (event.name === 'a2ui_reset') {
+                  for (const surface of Array.from(processor.model.surfacesMap.keys())) {
+                    processor.model.deleteSurface(surface);
+                  }
+                  setSurfaces([]);
                 } else if (event.name === 'a2ui_error') {
                   setError(
                     `Блок интерфейса не прошёл валидацию: ${event.value?.message || 'ошибка схемы'}. Данные — текстом ниже.`,

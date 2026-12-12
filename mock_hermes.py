@@ -22,8 +22,11 @@ EXAMPLE = HERE / "tests" / "fixtures" / "stats-card.messages.json"
 
 app = FastAPI(title="mock Hermes API")
 
+_calls = 0
+
 TEXT_HEAD = "Вот сводка по полю:\n"
 TEXT_TAIL = "\nКарточку можно обновить по клику."
+BAD_BLOCK = "<a2ui-json>\n[{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"main\",\"catalogId\":\"x\",\"components\":[{\"id\":\"root\",\"component\":\"Card\",\"child\":\"nope\"}]}}]\n</a2ui-json>"
 
 
 def _block() -> str:
@@ -37,6 +40,8 @@ def _chunks(text: str, size: int = 24) -> list[str]:
 
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request) -> Any:
+    global _calls
+    _calls += 1
     body = await request.json()
     expected = os.environ.get("MOCK_API_KEY", "").strip()
     if expected:
@@ -54,6 +59,9 @@ async def chat_completions(request: Request) -> Any:
         response_text = TEXT_HEAD + TEXT_TAIL
     elif mode == "bad_json":
         response_text = "Держи:\n<a2ui-json>\n{\"createSurface\": {\"surfaceId\": }}\n</a2ui-json>"
+    elif mode == "invalid_once":
+        # Первый ответ — битый блок (ссылка на несуществующий компонент), второй — валидный.
+        response_text = TEXT_HEAD + (BAD_BLOCK if _calls == 1 else _block()) + TEXT_TAIL
     elif mode == "approval":
         response_text = "Надо подтверждение."
 
