@@ -59,6 +59,9 @@ log = logging.getLogger("a2ui.server")
 A2UI_TOKEN = os.environ.get("A2UI_TOKEN", "").strip()
 A2UI_MODEL = os.environ.get("A2UI_MODEL", "").strip() or None
 RETRY_ON_INVALID = os.environ.get("A2UI_RETRY", "1").strip() != "0"
+# Продолжать сессию Hermes по X-Hermes-Session-Id (история живёт в state.db Hermes).
+USE_HERMES_SESSION = os.environ.get("A2UI_HERMES_SESSION", "1").strip() != "0"
+SESSION_PREFIX = os.environ.get("A2UI_SESSION_PREFIX", "a2ui-")
 
 app = FastAPI(title="AG-UI + A2UI adapter for Hermes Agent", version="0.2.0")
 REGISTRY = ThreadRegistry()
@@ -131,7 +134,11 @@ async def _attempt(
 
     async def pump() -> None:
         try:
-            async for event_name, payload in stream_chat(messages, model=A2UI_MODEL):
+            session = None
+            if USE_HERMES_SESSION:
+                safe = "".join(ch if ch.isalnum() or ch in "_.:-" else "_" for ch in thread_id)[:80]
+                session = f"{SESSION_PREFIX}{safe}"
+            async for event_name, payload in stream_chat(messages, model=A2UI_MODEL, session_id=session):
                 await queue.put((event_name, payload))
         except Exception as exc:  # noqa: BLE001 — ошибку отдаём в основной цикл
             await queue.put(("__error__", exc))

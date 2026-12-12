@@ -38,10 +38,23 @@ class HermesError(Exception):
         self.body = body
 
 
+def _headers(session_id: str | None = None) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    key = _api_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if session_id:
+        # Hermes продолжает свою сессию: история берётся из его state.db,
+        # а не из тела запроса (api_server_openai_routes.py:899).
+        headers["X-Hermes-Session-Id"] = session_id
+    return headers
+
+
 async def stream_chat(
     messages: list[dict[str, str]],
     *,
     model: str | None = None,
+    session_id: str | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Отдаёт (event, payload): event = "" для обычного чанка chat.completions.
 
@@ -53,10 +66,7 @@ async def stream_chat(
     payload: dict[str, Any] = {"messages": messages, "stream": True}
     if model:
         payload["model"] = model
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-    key = _api_key()
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
+    headers = _headers(session_id)
 
     timeout = httpx.Timeout(None, connect=15.0, read=None)
     async with httpx.AsyncClient(timeout=timeout) as client:
