@@ -21,6 +21,30 @@ import {basicCatalog, injectBasicCatalogStyles} from '@a2ui/web_core/catalogs/ba
 const CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
 const TOKEN_KEY = 'a2ui_token';
 
+// Модель иногда отвечает чатовой разметкой (её требует системный промпт основного
+// агента). Показываем такие блоки нативными сворачиваемыми элементами, а не тегами.
+type Segment = {kind: 'text'; text: string} | {kind: 'details'; title: string; body: string};
+
+function parseChatMarkup(text: string): Segment[] {
+  const segments: Segment[] = [];
+  const re = /<details[^>]*>\s*<summary[^>]*>([\s\S]*?)<\/summary>([\s\S]*?)<\/details>/gi;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const before = text.slice(last, match.index).trim();
+    if (before) segments.push({kind: 'text', text: before});
+    segments.push({
+      kind: 'details',
+      title: match[1].replace(/<[^>]+>/g, '').trim(),
+      body: match[2].replace(/<\/?(details|summary)[^>]*>/gi, '').trim(),
+    });
+    last = match.index + match[0].length;
+  }
+  const rest = text.slice(last).replace(/<\/?(details|summary)[^>]*>/gi, '').trim();
+  if (rest) segments.push({kind: 'text', text: rest});
+  return segments;
+}
+
 injectBasicCatalogStyles();
 
 function newInput(threadId: string, runId: string, text: string, action?: unknown, replay = false) {
@@ -264,7 +288,22 @@ export function App() {
       {status && (
         <div style={{color: '#666', fontSize: 13, margin: '8px 0'}}>{status}</div>
       )}
-      {text && <p style={{whiteSpace: 'pre-wrap'}}>{text}</p>}
+      {text &&
+        parseChatMarkup(text).map((segment, index) =>
+          segment.kind === 'details' ? (
+            <details
+              key={index}
+              style={{margin: '8px 0', border: '1px solid #e3e3e3', borderRadius: 8, padding: '6px 10px'}}
+            >
+              <summary style={{cursor: 'pointer', fontWeight: 600}}>{segment.title}</summary>
+              <div style={{whiteSpace: 'pre-wrap', marginTop: 6}}>{segment.body}</div>
+            </details>
+          ) : (
+            <p key={index} style={{whiteSpace: 'pre-wrap'}}>
+              {segment.text}
+            </p>
+          ),
+        )}
       <div style={{display: 'grid', gap: 16}}>
         {surfaces.map(surface => (
           <A2uiSurface key={surface.id} surface={surface} />
