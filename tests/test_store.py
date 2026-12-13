@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from store import ThreadStore
-import metrics
+from hermes_a2ui.store import ThreadStore
+from hermes_a2ui import metrics
 
 SURFACE = {"version": "1.0", "createSurface": {"surfaceId": "main", "catalogId": "x", "components": []}}
 

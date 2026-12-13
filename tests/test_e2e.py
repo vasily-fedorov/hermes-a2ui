@@ -75,7 +75,7 @@ def _servers(mock_mode: str, state_dir: str):
 
 
 def _body(thread: str = "thr_e2e") -> dict:
-    from test_agui_client import build_input
+    from hermes_a2ui.cli import build_input
 
     return build_input("Покажи сводку по полю", thread, "run_e2e")
 

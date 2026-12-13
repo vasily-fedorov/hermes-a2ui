@@ -25,20 +25,53 @@ Hermes и отдаёт поток событий AG-UI: текст — обыч�
 
 Своих парсеров A2UI в проекте нет намеренно: сообщения валидируются схемой каталога.
 
-## Запуск
+## Установка пакетом (для других агентов)
+
+Пакет `hermes-a2ui` ставится в любое окружение и даёт одну команду:
+
+```bash
+pipx install hermes-a2ui            # или: pip install hermes-a2ui
+hermes-a2ui serve --port 8090 --token <токен> \
+    --hermes-url http://127.0.0.1:8642 --hermes-env-file ~/.hermes/.env
+```
+
+Что внутри команды:
+
+- `serve` — поднимает сервис и раздаёт собранный клиент по `/` (собранный `web/dist`
+  лежит внутри пакета, отдельная сборка не нужна);
+- `check --url … --token …` — проверка любого живого endpoint по контракту: порядок
+  событий, операции в `ACTIVITY_SNAPSHOT`, отсутствие `CUSTOM`. Годится как приёмка
+  для чужого клиента и как smoke-тест после деплоя.
+
+Ключи и параметры можно задавать флагами или переменными окружения
+(`HERMES_API_URL`, `HERMES_API_KEY`, `HERMES_ENV_FILE`, `A2UI_TOKEN`, `A2UI_STATE_DIR`,
+`A2UI_WEB_DIR`, `A2UI_CATALOG_PATH`, `A2UI_THREAD_KEY`, `A2UI_RETRY`, `PORT`).
+
+Сборка колеса и проверка установки:
+
+```bash
+pip wheel . --no-deps -w dist && python3 -m venv /tmp/v && /tmp/v/bin/pip install dist/*.whl
+/tmp/v/bin/hermes-a2ui check --url http://127.0.0.1:8090/awp --token <токен>
+```
+
+## Запуск из исходников
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env          # вписать HERMES_API_KEY (в Hermes это API_SERVER_KEY)
-.venv/bin/python main.py      # 127.0.0.1:8090
+.venv/bin/python -m uvicorn hermes_a2ui.server:app --port 8090
 ```
+
+Код живёт в пакете `hermes_a2ui/`; `main.py` в корне — совместимость для
+`uvicorn main:app`. Клиент собирается в `hermes_a2ui/web/dist`
+(`cd web && npm run build`).
 
 Проверка без модели (мок Hermes):
 
 ```bash
 .venv/bin/python -m uvicorn mock_hermes:app --port 8643 &
-HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python main.py &
-.venv/bin/python test_agui_client.py --url http://127.0.0.1:8090/awp
+HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python -m uvicorn hermes_a2ui.server:app --port 8090 &
+.venv/bin/hermes-a2ui check --url http://127.0.0.1:8090/awp
 ```
 
 Проверка на живом Hermes — то же без `HERMES_API_URL` и с ключом из `~/.hermes/.env`.

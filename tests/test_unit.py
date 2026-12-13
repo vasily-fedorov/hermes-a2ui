@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from agui_a2ui_bridge import (
+from hermes_a2ui.bridge import (
     BASE_INSTRUCTION,
     CATALOG_ID,
     BridgeError,
@@ -101,7 +101,7 @@ def test_action_to_text_canonical_user_action():
 
 
 def test_group_operations_one_group_per_surface():
-    from agui_a2ui_bridge import group_operations
+    from hermes_a2ui.bridge import group_operations
 
     payloads = [
         {"version": "1.0", "createSurface": {"surfaceId": "a", "components": []}},
@@ -114,7 +114,7 @@ def test_group_operations_one_group_per_surface():
 
 
 def test_block_filter_cuts_blocks_from_text():
-    from agui_a2ui_bridge import A2uiBlockFilter
+    from hermes_a2ui.bridge import A2uiBlockFilter
 
     flt = A2uiBlockFilter()
     # Блок разрезан по чанкам, тег тоже рвётся пополам.
@@ -126,7 +126,7 @@ def test_block_filter_cuts_blocks_from_text():
 
 
 def test_block_filter_keeps_plain_text():
-    from agui_a2ui_bridge import A2uiBlockFilter
+    from hermes_a2ui.bridge import A2uiBlockFilter
 
     flt = A2uiBlockFilter()
     text = "".join(flt.feed(part) for part in ["Обычный ", "текст без ", "блоков"]) + flt.flush()
@@ -135,7 +135,7 @@ def test_block_filter_keeps_plain_text():
 
 
 def test_block_filter_drops_unclosed_block():
-    from agui_a2ui_bridge import A2uiBlockFilter
+    from hermes_a2ui.bridge import A2uiBlockFilter
 
     flt = A2uiBlockFilter()
     text = "".join(flt.feed(part) for part in ["До.", "<a2ui-json>[{\"broken\":"]) + flt.flush()
@@ -150,7 +150,7 @@ def test_system_prompt_contains_catalog_schema():
     caps = read_capabilities(
         {"a2uiRendererCapabilities": {"1.0": {"supportedCatalogIds": [CATALOG_ID]}}}
     )
-    from agui_a2ui_bridge import GENERATOR
+    from hermes_a2ui.bridge import GENERATOR
 
     processor = GENERATOR.create_processor(caps)
     prompt = build_system_prompt(processor)
@@ -163,7 +163,7 @@ def test_build_messages_requires_user():
     caps = read_capabilities(
         {"a2uiRendererCapabilities": {"1.0": {"supportedCatalogIds": [CATALOG_ID]}}}
     )
-    from agui_a2ui_bridge import GENERATOR
+    from hermes_a2ui.bridge import GENERATOR
 
     processor = GENERATOR.create_processor(caps)
     with pytest.raises(BridgeError):
@@ -171,7 +171,7 @@ def test_build_messages_requires_user():
 
 
 def test_resolve_thread_by_token(monkeypatch):
-    import main
+    from hermes_a2ui import server as main
 
     monkeypatch.setattr(main, "THREAD_KEY_MODE", "token")
     key_a = main.resolve_thread("thr_1", "secret-token")
@@ -182,7 +182,7 @@ def test_resolve_thread_by_token(monkeypatch):
 
 
 def test_resolve_thread_by_client(monkeypatch):
-    import main
+    from hermes_a2ui import server as main
 
     monkeypatch.setattr(main, "THREAD_KEY_MODE", "client")
     assert main.resolve_thread("thr_1", "secret") == "thr_1"

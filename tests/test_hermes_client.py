@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import hermes_client
-from hermes_client import _headers
+from hermes_a2ui import hermes_client
+from hermes_a2ui.hermes_client import _headers
 
 
 def test_headers_include_key(monkeypatch):

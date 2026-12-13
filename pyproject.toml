@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-a2ui"
+version = "0.4.0"
+description = "AG-UI + A2UI адаптер для Hermes Agent: текст и интерфейсы из ответа модели"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Alisa Vasilyeva", email = "alisa@assistagro.local"}]
+keywords = ["ag-ui", "a2ui", "hermes", "generative-ui", "sse"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Framework :: FastAPI",
+  "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+  "httpx>=0.28",
+  "ag-ui-protocol==1.0.0",
+  "a2ui-agent-sdk==0.14.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+hermes-a2ui = "hermes_a2ui.cli:main"
+
+[project.urls]
+Documentation = "https://github.com/assistagro/hermes-a2ui#readme"
+
+[tool.setuptools]
+packages = ["hermes_a2ui"]
+
+[tool.setuptools.package-data]
+hermes_a2ui = ["catalogs/*.json", "web/dist/*", "web/dist/assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
