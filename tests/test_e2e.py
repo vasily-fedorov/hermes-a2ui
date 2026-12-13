@@ -119,9 +119,19 @@ def test_retry_after_invalid_block(tmp_path):
     with _servers("invalid_once", str(tmp_path)) as base:
         events = _events(base, _body("thr_retry"))
         names = _customs(events)
-        assert "a2ui_error" in names, names
         assert "retry" in names, names
         assert "a2ui" in names, names  # повтор собрал интерфейс
+        # Ошибка клиенту не показывается, если автоповтор удался
+        assert "a2ui_error" not in names, names
+        assert events[-1].get("type") == "RUN_FINISHED"
+
+
+def test_invalid_block_reported_when_retry_fails(tmp_path):
+    with _servers("bad_json", str(tmp_path)) as base:
+        events = _events(base, _body("thr_bad"))
+        names = _customs(events)
+        assert "retry" in names, names
+        assert "a2ui_error" in names, names
         assert events[-1].get("type") == "RUN_FINISHED"
 
 

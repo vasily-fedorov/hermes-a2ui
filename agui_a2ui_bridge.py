@@ -15,7 +15,7 @@ import asyncio
 import logging
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +131,7 @@ def read_capabilities(forwarded_props: Any) -> dict[str, Any]:
 class _Thread:
     state: RendererState
     lock: asyncio.Lock
+    surfaces: set[str] = field(default_factory=set)
 
 
 class ThreadRegistry:
@@ -245,12 +246,69 @@ def history_to_messages(agui_messages: list[Any], *, limit: int = 40) -> list[di
     return out
 
 
+def normalize_messages(payloads: list[dict[str, Any]], known: set[str]) -> list[dict[str, Any]]:
+    """Приводит поток A2UI-сообщений к самодостаточному виду.
+
+    Модель часто обновляет поверхность, созданную в прошлом ответе (или в прошлой
+    сессии). Рендерер такой update без createSurface не примет, поэтому обновление
+    превращаем в создание. `known` — поверхности, уже показанные этому клиенту.
+    """
+    out: list[dict[str, Any]] = []
+    for message in payloads:
+        created = message.get("createSurface")
+        updated = message.get("updateComponents")
+        data = message.get("updateDataModel")
+        deleted = message.get("deleteSurface")
+        surface_id = None
+        if isinstance(created, dict):
+            surface_id = created.get("surfaceId")
+            if surface_id:
+                known.add(surface_id)
+            out.append(message)
+        elif isinstance(updated, dict):
+            surface_id = updated.get("surfaceId")
+            if surface_id and surface_id not in known:
+                created_payload = {
+                    "surfaceId": surface_id,
+                    "catalogId": updated.get("catalogId") or CATALOG_ID,
+                    "components": updated.get("components") or [],
+                }
+                out.append({"version": message.get("version", "1.0"), "createSurface": created_payload})
+                known.add(surface_id)
+            else:
+                out.append(message)
+        elif isinstance(data, dict):
+            surface_id = data.get("surfaceId")
+            if surface_id in known:
+                out.append(message)
+            # иначе данных некуда класть — молча пропускаем
+        elif isinstance(deleted, dict):
+            surface_id = deleted.get("surfaceId")
+            if surface_id in known:
+                known.discard(surface_id)
+                out.append(message)
+        else:
+            out.append(message)
+    return out
+
+
 def build_hermes_messages(
     processor: A2uiRequestProcessor,
     agui_messages: list[Any],
     forwarded_props: Any,
 ) -> list[dict[str, str]]:
     messages = [{"role": "system", "content": build_system_prompt(processor)}]
+    if isinstance(forwarded_props, dict) and forwarded_props.get("a2uiNewSurface"):
+        # Новый экран клиента: своя поверхность, чтобы не менять предыдущие ответы.
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "Для этого ответа создай НОВЫЙ surfaceId (уникальный для ответа, "
+                    "например s_<короткий номер>) и не изменяй поверхности из прошлых ответов."
+                ),
+            }
+        )
     messages.extend(history_to_messages(agui_messages))
     action = action_to_text(forwarded_props)
     if action:

@@ -47,7 +47,14 @@ function parseChatMarkup(text: string): Segment[] {
 
 injectBasicCatalogStyles();
 
-function newInput(threadId: string, runId: string, text: string, action?: unknown, replay = false) {
+function newInput(
+  threadId: string,
+  runId: string,
+  text: string,
+  action?: unknown,
+  replay = false,
+  newSurface = false,
+) {
   const forwardedProps: Record<string, unknown> = {
     a2uiRendererCapabilities: {
       '1.0': {supportedCatalogIds: [CATALOG_ID], inlineCatalogs: []},
@@ -55,6 +62,7 @@ function newInput(threadId: string, runId: string, text: string, action?: unknow
   };
   if (action) forwardedProps.a2uiAction = action;
   if (replay) forwardedProps.a2uiReplay = true;
+  if (newSurface) forwardedProps.a2uiNewSurface = true;
   return {
     threadId,
     runId,
@@ -66,29 +74,25 @@ function newInput(threadId: string, runId: string, text: string, action?: unknow
   };
 }
 
-export function App() {
-  const threadId = useRef(`thr_${crypto.randomUUID().slice(0, 8)}`);
-  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || '');
-  const [tokenInput, setTokenInput] = useState('');
-  const [text, setText] = useState('');
-  const [status, setStatus] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [prompt, setPrompt] = useState('Покажи карточку со сводкой по полю: пшеница, 120 га, всхожесть 87%');
-  const [surfaces, setSurfaces] = useState<SurfaceModel<any>[]>([]);
-  const [thread, setThread] = useState(threadId.current);
-  const sendRef = useRef<((text: string, action?: unknown) => Promise<void>) | null>(null);
+type Screen = {
+  id: string;
+  question: string;
+  text: string;
+  messages: unknown[];
+  error: string | null;
+  status: string;
+  done: boolean;
+};
 
-  const processor = useMemo(
-    () =>
-      new MessageProcessor([basicCatalog as any], (action) => {
-        // Клик в виджете: отправляем действие новым run-ом.
-        void sendRef.current?.('', action);
-      }),
-    [],
+const MAX_SCREENS = 50;
+
+/** Поверхности одного экрана: свой обработчик, свой набор surfaces. */
+function SurfaceList({processor}: {processor: MessageProcessor<any>}) {
+  const [surfaces, setSurfaces] = useState<SurfaceModel<any>[]>(() =>
+    Array.from(processor.model.surfacesMap.values()),
   );
-
   useEffect(() => {
+    setSurfaces(Array.from(processor.model.surfacesMap.values()));
     const created = processor.onSurfaceCreated(surface => {
       setSurfaces(prev => [...prev.filter(s => s.id !== surface.id), surface]);
     });
@@ -100,19 +104,99 @@ export function App() {
       deleted.unsubscribe();
     };
   }, [processor]);
+  return (
+    <div style={{display: 'grid', gap: 16}}>
+      {surfaces.map(surface => (
+        <A2uiSurface key={surface.id} surface={surface} />
+      ))}
+    </div>
+  );
+}
+
+export function App() {
+  const threadId = useRef(`thr_${crypto.randomUUID().slice(0, 8)}`);
+  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || '');
+  const [tokenInput, setTokenInput] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [prompt, setPrompt] = useState('Покажи карточку со сводкой по полю: пшеница, 120 га, всхожесть 87%');
+  const [screens, setScreens] = useState<Screen[]>([]);
+  const [viewIndex, setViewIndex] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [thread, setThread] = useState(threadId.current);
+  const processors = useRef(new Map<string, MessageProcessor<any>>());
+  const sendRef = useRef<((text: string, action?: unknown) => Promise<void>) | null>(null);
+
+  const processorFor = useCallback((id: string) => {
+    let processor = processors.current.get(id);
+    if (!processor) {
+      processor = new MessageProcessor([basicCatalog as any], action => {
+        // Клик в виджете: отправляем действие новым run-ом.
+        void sendRef.current?.('', action);
+      });
+      processors.current.set(id, processor);
+    }
+    return processor;
+  }, []);
+
+  // Модель может обновлять поверхность, созданную в прошлом ответе: на новом экране
+  // её ещё нет. Тогда обновление превращаем в создание — иначе рендерер ругается
+  // «Surface not found».
+  const applyA2ui = useCallback((processor: MessageProcessor<any>, message: any) => {
+    const update = message?.updateComponents;
+    const data = message?.updateDataModel;
+    const target = update?.surfaceId || data?.surfaceId;
+    const exists = target ? processor.model.surfacesMap.has(target) : true;
+    try {
+      if (update && !exists) {
+        processor.processMessages([
+          {
+            version: message.version,
+            createSurface: {
+              surfaceId: update.surfaceId,
+              catalogId: CATALOG_ID,
+              components: update.components,
+            },
+          },
+        ]);
+        return;
+      }
+      if (data && !exists) return; // данным некуда лечь — поверхность не создана
+      processor.processMessages([message]);
+    } catch (err) {
+      console.warn('A2UI-сообщение отклонено рендерером', message, err);
+    }
+  }, []);
+
+  const patchScreen = useCallback((id: string, patch: (screen: Screen) => Screen) => {
+    setScreens(prev => prev.map(screen => (screen.id === id ? patch(screen) : screen)));
+  }, []);
 
   const send = useCallback(
     async (message: string, action?: unknown) => {
-      if (!token) {
-        setError('нужен токен доступа');
-        return;
-      }
+      if (!token) return;
+      const screenId = crypto.randomUUID().slice(0, 8);
+      const liveProcessor = processorFor(screenId);
+      // Каждый экран начинается с текущего состояния интерфейса: сервер присылает
+      // сохранённые сообщения (createSurface) заново, и модель обновляет уже
+      // существующие поверхности. Прошлые экраны не меняются — у них свой обработчик.
+      const replay = true;
+      const newSurface = false;
+      setScreens(prev => [
+        ...prev.slice(-(MAX_SCREENS - 1)),
+        {
+          id: screenId,
+          question: message || (action ? 'действие в интерфейсе' : ''),
+          text: '',
+          messages: [],
+          error: null,
+          status: 'думаю…',
+          done: false,
+        },
+      ]);
+      setViewIndex(null);
       setBusy(true);
-      setError(null);
-      if (!action) setText('');
-      setStatus('думаю…');
       const runId = crypto.randomUUID().slice(0, 8);
-      const body = newInput(threadId.current, runId, message, action, surfaces.length === 0);
+      const body = newInput(threadId.current, runId, message, action, replay, newSurface);
       try {
         const response = await fetch('/awp', {
           method: 'POST',
@@ -126,6 +210,7 @@ export function App() {
         if (response.status === 401) {
           localStorage.removeItem(TOKEN_KEY);
           setToken('');
+          setLoginError('токен не принят — введите заново');
           throw new Error('токен не принят — введите заново');
         }
         if (!response.ok || !response.body) {
@@ -152,36 +237,45 @@ export function App() {
                 break;
               case 'TEXT_MESSAGE_CONTENT':
                 collected += event.delta || '';
-                setText(collected);
+                patchScreen(screenId, s => ({...s, text: collected}));
                 break;
               case 'CUSTOM':
                 if (event.name === 'a2ui') {
-                  processor.processMessages([event.value]);
+                  applyA2ui(liveProcessor, event.value);
+                  patchScreen(screenId, s => ({...s, messages: [...s.messages, event.value]}));
                 } else if (event.name === 'tool_progress') {
                   const progress = event.value || {};
-                  setStatus(
-                    progress.status === 'completed'
-                      ? 'думаю…'
-                      : `${progress.emoji || ''} ${progress.tool}: ${progress.label || ''}`.trim(),
-                  );
+                  patchScreen(screenId, s => ({
+                    ...s,
+                    status:
+                      progress.status === 'completed'
+                        ? 'думаю…'
+                        : `${progress.emoji || ''} ${progress.tool}: ${progress.label || ''}`.trim(),
+                  }));
                 } else if (event.name === 'status') {
                   const payload = event.value || {};
-                  setStatus(payload.text || payload.message || 'работаю…');
+                  patchScreen(screenId, s => ({
+                    ...s,
+                    status: payload.text || payload.message || 'работаю…',
+                  }));
                 } else if (event.name === 'retry') {
-                  setStatus('пересобираю интерфейс…');
+                  patchScreen(screenId, s => ({...s, status: 'пересобираю интерфейс…'}));
                 } else if (event.name === 'a2ui_reset') {
-                  for (const surface of Array.from(processor.model.surfacesMap.keys())) {
-                    processor.model.deleteSurface(surface);
+                  for (const surface of Array.from(liveProcessor.model.surfacesMap.keys())) {
+                    liveProcessor.model.deleteSurface(surface);
                   }
-                  setSurfaces([]);
+                  patchScreen(screenId, s => ({...s, messages: []}));
                 } else if (event.name === 'a2ui_error') {
-                  setError(
-                    `Блок интерфейса не прошёл валидацию: ${event.value?.message || 'ошибка схемы'}. Данные — текстом ниже.`,
-                  );
+                  patchScreen(screenId, s => ({
+                    ...s,
+                    error: `Блок интерфейса не прошёл валидацию: ${
+                      event.value?.message || 'ошибка схемы'
+                    }. Данные — текстом ниже.`,
+                  }));
                 }
                 break;
               case 'RUN_ERROR':
-                setError(`${event.code}: ${event.message}`);
+                patchScreen(screenId, s => ({...s, error: `${event.code}: ${event.message}`}));
                 break;
               default:
                 break;
@@ -189,13 +283,16 @@ export function App() {
           }
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        patchScreen(screenId, s => ({
+          ...s,
+          error: err instanceof Error ? err.message : String(err),
+        }));
       } finally {
+        patchScreen(screenId, s => ({...s, done: true, status: ''}));
         setBusy(false);
-        setStatus('');
       }
     },
-    [processor, token],
+    [applyA2ui, patchScreen, processorFor, screens.length, token],
   );
 
   useEffect(() => {
@@ -216,13 +313,13 @@ export function App() {
             const value = tokenInput.trim();
             if (!value) return;
             if (!/^[\x21-\x7E]+$/.test(value)) {
-              setError('токен — латинские буквы, цифры и символы без пробелов');
+              setLoginError('токен — латинские буквы, цифры и символы без пробелов');
               return;
             }
             localStorage.setItem(TOKEN_KEY, value);
             setToken(value);
             setTokenInput('');
-            setError(null);
+            setLoginError('');
           }}
           style={{display: 'flex', gap: 8}}
         >
@@ -238,20 +335,36 @@ export function App() {
             Войти
           </button>
         </form>
-        {error && (
+        {loginError && (
           <pre style={{background: '#fee', color: '#900', padding: 10, borderRadius: 8, whiteSpace: 'pre-wrap'}}>
-            {error}
+            {loginError}
           </pre>
         )}
       </div>
     );
   }
 
+  const liveIndex = screens.length - 1;
+  const currentIndex = viewIndex === null ? liveIndex : Math.min(viewIndex, liveIndex);
+  const current = screens[currentIndex];
+  const isLive = currentIndex === liveIndex;
+
+  const goBack = () => {
+    if (currentIndex > 0) setViewIndex(currentIndex - 1);
+  };
+  const goForward = () => {
+    if (currentIndex < liveIndex) {
+      const next = currentIndex + 1;
+      setViewIndex(next === liveIndex ? null : next);
+    }
+  };
+
   return (
     <div style={{fontFamily: 'system-ui, sans-serif', maxWidth: 860, margin: '0 auto', padding: 24}}>
       <h1 style={{fontSize: 20, marginBottom: 4}}>A2UI reference client</h1>
       <p style={{color: '#666', marginTop: 0, fontSize: 13}}>
-        thread {thread} · каталог basic v1.0 · {surfaces.length} surface ·{' '}
+        thread {thread} · каталог basic v1.0 · экран {screens.length ? currentIndex + 1 : 0} из{' '}
+        {screens.length} ·{' '}
         <a
           href="#"
           onClick={event => {
@@ -264,6 +377,29 @@ export function App() {
           сменить токен
         </a>
       </p>
+
+      <div style={{display: 'flex', gap: 8, marginBottom: 12}}>
+        <button
+          onClick={goBack}
+          disabled={currentIndex <= 0 || !screens.length}
+          style={{padding: '6px 12px'}}
+        >
+          ← назад
+        </button>
+        <button
+          onClick={goForward}
+          disabled={!screens.length || currentIndex >= liveIndex}
+          style={{padding: '6px 12px'}}
+        >
+          вперёд →
+        </button>
+        {!isLive && (
+          <button onClick={() => setViewIndex(null)} style={{padding: '6px 12px'}}>
+            к текущему
+          </button>
+        )}
+      </div>
+
       <form
         onSubmit={event => {
           event.preventDefault();
@@ -280,35 +416,59 @@ export function App() {
           {busy ? '…' : 'Отправить'}
         </button>
       </form>
-      {error && (
-        <pre style={{background: '#fee', color: '#900', padding: 10, borderRadius: 8, whiteSpace: 'pre-wrap'}}>
-          {error}
-        </pre>
-      )}
-      {status && (
-        <div style={{color: '#666', fontSize: 13, margin: '8px 0'}}>{status}</div>
-      )}
-      {text &&
-        parseChatMarkup(text).map((segment, index) =>
-          segment.kind === 'details' ? (
-            <details
-              key={index}
-              style={{margin: '8px 0', border: '1px solid #e3e3e3', borderRadius: 8, padding: '6px 10px'}}
+      {current && (
+        <section style={{marginTop: 16}}>
+          {current.question && (
+            <div
+              style={{
+                background: '#f1f5f9',
+                borderRadius: 8,
+                padding: '8px 12px',
+                marginBottom: 12,
+                fontSize: 14,
+              }}
             >
-              <summary style={{cursor: 'pointer', fontWeight: 600}}>{segment.title}</summary>
-              <div style={{whiteSpace: 'pre-wrap', marginTop: 6}}>{segment.body}</div>
-            </details>
-          ) : (
-            <p key={index} style={{whiteSpace: 'pre-wrap'}}>
-              {segment.text}
-            </p>
-          ),
-        )}
-      <div style={{display: 'grid', gap: 16}}>
-        {surfaces.map(surface => (
-          <A2uiSurface key={surface.id} surface={surface} />
-        ))}
-      </div>
+              <b>Вопрос:</b> {current.question}
+            </div>
+          )}
+          {current.error && (
+            <pre
+              style={{
+                background: '#fee',
+                color: '#900',
+                padding: 10,
+                borderRadius: 8,
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {current.error}
+            </pre>
+          )}
+          {current.status && <div style={{color: '#666', fontSize: 13}}>{current.status}</div>}
+          {current.text &&
+            parseChatMarkup(current.text).map((segment, index) =>
+              segment.kind === 'details' ? (
+                <details
+                  key={index}
+                  style={{
+                    margin: '8px 0',
+                    border: '1px solid #e3e3e3',
+                    borderRadius: 8,
+                    padding: '6px 10px',
+                  }}
+                >
+                  <summary style={{cursor: 'pointer', fontWeight: 600}}>{segment.title}</summary>
+                  <div style={{whiteSpace: 'pre-wrap', marginTop: 6}}>{segment.body}</div>
+                </details>
+              ) : (
+                <p key={index} style={{whiteSpace: 'pre-wrap'}}>
+                  {segment.text}
+                </p>
+              ),
+            )}
+          <SurfaceList processor={processorFor(current.id)} />
+        </section>
+      )}
     </div>
   );
 }

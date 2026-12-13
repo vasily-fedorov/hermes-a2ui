@@ -1,11 +1,9 @@
 """Персистентность поверхностей по threadId.
 
-Хранит последние сырые ответы модели на поток: по ним после рестарта адаптера
-можно восстановить `RendererState` (пропустив их через тот же парсер) и отдать
-рендереру сохранённые поверхности заново.
-
-Не хранит ничего, кроме того, что модель уже отдала в этом потоке; каталог и
-состояние SDK не сериализуются — они восстанавливаются из текста.
+Хранит последний набор A2UI-сообщений, отправленных клиенту (уже нормализованных:
+createSurface вместо updateComponents там, где поверхности не было). По ним после
+рестарта адаптера состояние восстанавливается прогоном через тот же парсер — без
+сырого текста модели и без повторной валидации того, что могло устареть.
 """
 
 from __future__ import annotations
@@ -21,7 +19,7 @@ from typing import Any
 log = logging.getLogger("a2ui.store")
 
 STATE_DIR = Path(os.environ.get("A2UI_STATE_DIR", str(Path(__file__).parent / "state" / "threads")))
-MAX_RAW = 5
+MAX_PAYLOADS = 200
 MAX_THREADS = 300
 MAX_AGE_SECONDS = 14 * 24 * 3600
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -49,17 +47,19 @@ class ThreadStore:
             return {}
         return data
 
-    def save(self, thread_id: str, raw_response: str, user_text: str = "", assistant_text: str = "") -> None:
-        if not raw_response.strip():
+    def load_payloads(self, thread_id: str) -> list[dict[str, Any]]:
+        payloads = self.load(thread_id).get("payloads")
+        if not isinstance(payloads, list):
+            return []
+        return [item for item in payloads if isinstance(item, dict)]
+
+    def save(self, thread_id: str, payloads: list[dict[str, Any]], assistant_text: str = "") -> None:
+        if not payloads and not assistant_text.strip():
             return
-        data = self.load(thread_id)
-        raws = list(data.get("raw") or [])[-MAX_RAW + 1 :]
-        raws.append(raw_response[-40000:])
         payload = {
             "updated": time.time(),
-            "raw": raws,
-            "user": (user_text or data.get("user", ""))[-2000:],
-            "assistant": (assistant_text or data.get("assistant", ""))[-4000:],
+            "payloads": payloads[-MAX_PAYLOADS:],
+            "assistant": (assistant_text or "")[-4000:],
         }
         path = self._path(thread_id)
         tmp = path.with_suffix(".tmp")

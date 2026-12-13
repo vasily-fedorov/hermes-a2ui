@@ -45,6 +45,7 @@ from agui_a2ui_bridge import (
     BridgeError,
     ThreadRegistry,
     build_hermes_messages,
+    normalize_messages,
     read_capabilities,
 )
 from hermes_client import HermesError, delta_of, stream_chat
@@ -123,21 +124,24 @@ async def _attempt(
             return events
         if isinstance(part, A2uiPart):
             events = close_text()
-            for message in part.a2ui:
-                payload = message.model_dump(by_alias=True, exclude_none=True)
+            payloads = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
+            outgoing = normalize_messages(payloads, entry.surfaces)
+            for payload in outgoing:
                 events.append(_sse(CustomEvent(name="a2ui", value=payload)))
                 outcome["a2ui"] += 1
                 METRICS.inc("a2ui_a2ui_messages_total")
                 if outcome.get("first_surface_at") is None:
                     outcome["first_surface_at"] = time.monotonic()
+            outcome.setdefault("payloads", []).extend(outgoing)
             return events
         if isinstance(part, ErrorPart):
-            # Битый блок модели: в лог и клиенту, поток не рвём.
+            # Битый блок модели: в лог и в метрики. Клиенту показываем только если
+            # автоповтор не помог — иначе он видел бы ошибку перед удачным ответом.
             log.warning("thread %s: A2UI-блок отклонён: %s", thread_id, part.error)
             outcome["rejected"] += 1
             outcome["error"] = str(part.error)
             METRICS.inc("a2ui_rejected_total")
-            return [_sse(CustomEvent(name="a2ui_error", value={"message": str(part.error)}))]
+            return []
         return []
 
     stream = processor.open_stream(wrapped=True, state=entry.state, after_rejected_block="continue")
@@ -218,35 +222,38 @@ async def _attempt(
 
 
 def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str], Any]:
-    """Восстанавливает поверхности из хранилища в отдельном состоянии.
+    """Восстанавливает поверхности из хранилища.
 
-    Парсим в новую `RendererState`: в живом состоянии поверхности уже есть, и
-    повторное применение упало бы с «surface already exists». Живое состояние
-    подменяем только когда поток новый (после рестарта адаптера).
+    Сохранены уже нормализованные сообщения (createSurface вместо updateComponents),
+    поэтому их можно прогнать через парсер как обычный блок и получить готовое
+    состояние. Клиенту отдаём их же — он построит те же поверхности.
     """
-    stored = STORE.load(thread_id)
-    raws = stored.get("raw") or []
-    if not raws:
+    payloads = STORE.load_payloads(thread_id)
+    if not payloads:
         return [], None
     fresh = processor.create_state()
+    # Сохранённое могло быть написано при уже существующей поверхности: приводим к
+    # самодостаточному виду (createSurface) до разбора, иначе парсер отвергнет update.
+    known: set[str] = set()
+    payloads = normalize_messages(payloads, known)
+    block = "<a2ui-json>\n" + json.dumps(payloads, ensure_ascii=False) + "\n</a2ui-json>"
     events: list[str] = []
-    restored = 0
-    for raw in raws:
-        try:
-            parts = processor.parse_response(raw, True, state=fresh)
-        except Exception as exc:  # noqa: BLE001 — битый сохранённый ответ пропускаем
-            log.info("thread %s: сохранённый ответ пропущен: %s", thread_id, exc)
-            continue
-        for part in parts:
-            if isinstance(part, A2uiPart):
-                for message in part.a2ui:
-                    payload = message.model_dump(by_alias=True, exclude_none=True)
-                    events.append(_sse(CustomEvent(name="a2ui", value=payload)))
-                    restored += 1
-    if restored:
-        log.info("thread %s: восстановлено A2UI-сообщений: %s", thread_id, restored)
-        METRICS.inc("a2ui_replay_total")
-    return events, (fresh if restored else None)
+    try:
+        parts = processor.parse_response(block, True, state=fresh)
+    except Exception as exc:  # noqa: BLE001 — сохранённое могло устареть
+        log.info("thread %s: сохранённые сообщения пропущены: %s", thread_id, exc)
+        return [], None
+    for part in parts:
+        if isinstance(part, A2uiPart):
+            outgoing = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
+            for payload in outgoing:
+                events.append(_sse(CustomEvent(name="a2ui", value=payload)))
+    if not events:
+        return [], None
+    entry.surfaces = known
+    METRICS.inc("a2ui_replay_total")
+    log.info("thread %s: восстановлено A2UI-сообщений: %s", thread_id, len(events))
+    return events, fresh
 
 
 async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[str]:
@@ -285,6 +292,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
     attempts = 2 if RETRY_ON_INVALID else 1
     last_error: str | None = None
     last_text = ""
+    all_payloads: list[dict[str, Any]] = []
     first_surface_at: float | None = None
     try:
         async with entry.lock:
@@ -302,6 +310,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                 async for event in _attempt(processor, entry, thread_id, messages, message_id, outcome):
                     yield event
                 last_text = outcome["text"]
+                all_payloads.extend(outcome.get("payloads") or [])
                 if outcome.get("first_surface_at") and first_surface_at is None:
                     first_surface_at = outcome["first_surface_at"]
                 if outcome.get("approval"):
@@ -313,6 +322,8 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     return
                 last_error = outcome.get("error")
                 if outcome["a2ui"] or not outcome["rejected"] or index == attempts - 1:
+                    if outcome["rejected"] and not outcome["a2ui"]:
+                        yield _sse(CustomEvent(name="a2ui_error", value={"message": last_error}))
                     break
                 # Валидного интерфейса нет, блок отклонён — одна попытка починить.
                 METRICS.inc("a2ui_retries_total")
@@ -341,8 +352,8 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
         yield _sse(RunErrorEvent(message=str(exc), code="run_failed"))
         return
 
-    if last_text:
-        STORE.save(thread_id, last_text)
+    if last_text or all_payloads:
+        STORE.save(thread_id, all_payloads, last_text)
     if first_surface_at is not None:
         METRICS.observe("a2ui_first_surface_seconds", first_surface_at - started)
     METRICS.observe("a2ui_run_seconds", time.monotonic() - started)
