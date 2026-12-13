@@ -52,7 +52,7 @@ from a2ui.agent import A2uiPart, ErrorPart, TextPart
 
 from agui_a2ui_bridge import (
     CATALOG_ID,
-    GENERATOR,
+    A2uiBlockFilter,
     BridgeError,
     ThreadRegistry,
     build_hermes_messages,
@@ -96,8 +96,6 @@ app.add_middleware(
 REGISTRY = ThreadRegistry()
 STORE = ThreadStore()
 ENCODER = EventEncoder()
-# Каталог по умолчанию: нужен, чтобы разбирать текст даже в режиме без поверхностей.
-DEFAULT_CAPABILITIES = {"1.0": {"supportedCatalogIds": [CATALOG_ID]}}
 
 
 def _check_token(authorization: str | None) -> None:
@@ -186,8 +184,10 @@ async def _attempt(
     text_open = False
     tools: dict[int, dict[str, str]] = {}
     pending: list[str] = []
-    state = entry.state if entry is not None else processor.create_state()
+    emitted_chars = 0
+    state = entry.state if entry is not None else None
     surface_ids: set[str] = entry.surfaces if entry is not None else set()
+    text_filter = A2uiBlockFilter() if entry is None else None
 
     def close_text() -> list[str]:
         nonlocal text_open
@@ -197,9 +197,10 @@ async def _attempt(
         return [_sse(TextMessageEndEvent(message_id=message_id))]
 
     def text_events(text: str) -> list[str]:
-        nonlocal text_open
+        nonlocal text_open, emitted_chars
         if not text:
             return []
+        emitted_chars += len(text)
         events = []
         if not text_open:
             text_open = True
@@ -216,6 +217,7 @@ async def _attempt(
         if isinstance(part, A2uiPart):
             if not emit_a2ui:
                 # Клиент не предлагал A2UI: разметку выбрасываем, текст не засоряем.
+                outcome["dropped"] = outcome.get("dropped", 0) + 1
                 return close_text()
             events = close_text()
             payloads = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
@@ -236,7 +238,11 @@ async def _attempt(
             return []
         return []
 
-    stream = processor.open_stream(wrapped=True, state=state, after_rejected_block="continue")
+    stream = (
+        processor.open_stream(wrapped=True, state=state, after_rejected_block="continue")
+        if entry is not None
+        else None
+    )
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
     async def pump() -> None:
@@ -282,6 +288,7 @@ async def _attempt(
                 )
                 continue
             delta = delta_of(chunk)
+            outcome["chunks"] = outcome.get("chunks", 0) + 1
             if not delta:
                 if chunk.get("type") in ("approval_required", "approval.requested") or "approval" in chunk:
                     outcome["approval"] = True
@@ -308,12 +315,24 @@ async def _attempt(
             content = delta.get("content")
             if content:
                 outcome["text"] += content
-                for part in stream.feed(content):
-                    for event in handle_part(part):
+                if stream is None:
+                    for event in text_events(text_filter.feed(content)):
                         yield event
-        for part in stream.close():
-            for event in handle_part(part):
+                else:
+                    assert stream is not None
+                    for part in stream.feed(content):
+                        for event in handle_part(part):
+                            yield event
+        if stream is not None:
+            for part in stream.close():
+                for event in handle_part(part):
+                    yield event
+        elif text_filter is not None:
+            for event in text_events(text_filter.flush()):
                 yield event
+            if text_filter.saw_block:
+                outcome["dropped"] = outcome.get("dropped", 0) + 1
+        outcome["emitted"] = emitted_chars
         if buffer_text and pending:
             joined = "".join(pending)
             rest = joined[common_prefix_length(joined, already_sent) :]
@@ -397,7 +416,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
             # отвечаем обычным текстом без поверхностей. Процессор нужен только
             # чтобы вырезать A2UI-разметку из текста, если модель её всё же вставит.
             messages = build_plain_messages(run_input.messages, forwarded)
-            processor = GENERATOR.create_processor(DEFAULT_CAPABILITIES)
+            processor = None
             entry = None
         else:
             processor, entry, created = REGISTRY.processor(thread_id, capabilities)
@@ -462,7 +481,29 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     sent_text = outcome["text"]
                 else:
                     sent_text += outcome.get("extra") or ""
+                if entry is None and outcome.get("dropped") and not outcome.get("emitted"):
+                    # Модель ответила только интерфейсом, а клиент его не отрисует:
+                    # не оставляем пустой ответ.
+                    note = (
+                        "Модель ответила только интерфейсом A2UI, а этот клиент его "
+                        "не поддерживает. Переформулируйте вопрос текстом."
+                    )
+                    sent_text = note
+                    for event in (
+                        _sse(TextMessageStartEvent(message_id=message_id)),
+                        _sse(TextMessageContentEvent(message_id=message_id, delta=note)),
+                        _sse(TextMessageEndEvent(message_id=message_id)),
+                    ):
+                        yield event
                 last_text = outcome["text"]
+                log.info(
+                    "thread %s: попытка %s — чанков %s, текста %s симв., a2ui=%s",
+                    thread_id,
+                    index + 1,
+                    outcome.get("chunks", 0),
+                    len(outcome["text"]),
+                    outcome["a2ui"],
+                )
                 all_payloads.extend(outcome.get("payloads") or [])
                 if outcome.get("first_surface_at") and first_surface_at is None:
                     first_surface_at = outcome["first_surface_at"]

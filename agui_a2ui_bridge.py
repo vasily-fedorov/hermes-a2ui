@@ -258,6 +258,65 @@ def group_operations(
     return [(key, groups[key]) for key in order]
 
 
+class A2uiBlockFilter:
+    """Вырезает A2UI-разметку из текста, не разбирая её.
+
+    Режим без поверхностей: клиент не отрисует интерфейс, поэтому блоки
+    `<a2ui-json>…</a2ui-json>` и `<a2ui>…</a2ui>` выбрасываются целиком, а текст
+    вокруг них идёт как есть. Поток режется на чанки, поэтому неполные теги
+    придерживаем до следующего куска.
+    """
+
+    OPEN_TAGS = ("<a2ui-json>", "<a2ui>")
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._in_block = False
+        self._close_tag = ""
+        self.saw_block = False
+
+    def feed(self, chunk: str) -> str:
+        self._buffer += chunk
+        out: list[str] = []
+        while True:
+            if self._in_block:
+                index = self._buffer.find(self._close_tag)
+                if index == -1:
+                    keep = len(self._close_tag) - 1
+                    self._buffer = self._buffer[-keep:] if keep else ""
+                    return "".join(out)
+                self._buffer = self._buffer[index + len(self._close_tag) :]
+                self._in_block = False
+                continue
+            found = [(self._buffer.find(tag), tag) for tag in self.OPEN_TAGS]
+            found = [(pos, tag) for pos, tag in found if pos != -1]
+            if not found:
+                keep = 0
+                for tag in self.OPEN_TAGS:
+                    for length in range(1, len(tag)):
+                        if self._buffer.endswith(tag[:length]):
+                            keep = max(keep, length)
+                if keep:
+                    out.append(self._buffer[:-keep])
+                    self._buffer = self._buffer[-keep:]
+                else:
+                    out.append(self._buffer)
+                    self._buffer = ""
+                return "".join(out)
+            position, tag = min(found)
+            out.append(self._buffer[:position])
+            self._buffer = self._buffer[position + len(tag) :]
+            self._in_block = True
+            self._close_tag = "</" + tag[1:]
+            self.saw_block = True
+
+    def flush(self) -> str:
+        rest = "" if self._in_block else self._buffer
+        self._buffer = ""
+        self._in_block = False
+        return rest
+
+
 def build_plain_messages(agui_messages: list[Any], forwarded_props: Any) -> list[dict[str, str]]:
     """Сообщения для ответа без A2UI: клиент не предложил каталог.
 
@@ -266,7 +325,11 @@ def build_plain_messages(agui_messages: list[Any], forwarded_props: Any) -> list
     messages = [
         {
             "role": "system",
-            "content": "Ты полезный ассистент. Отвечай кратко, по делу, на русском языке.",
+            "content": (
+                "Ты полезный ассистент. Отвечай кратко, по делу, на русском языке. "
+                "Интерфейсные блоки A2UI в этом ответе не нужны: клиент их не отрисует. "
+                "Дай обычный текстовый ответ."
+            ),
         }
     ]
     messages.extend(history_to_messages(agui_messages))

@@ -113,6 +113,35 @@ def test_group_operations_one_group_per_surface():
     assert len(groups[0][1]) == 2
 
 
+def test_block_filter_cuts_blocks_from_text():
+    from agui_a2ui_bridge import A2uiBlockFilter
+
+    flt = A2uiBlockFilter()
+    # Блок разрезан по чанкам, тег тоже рвётся пополам.
+    chunks = ["Вот сводка.\n", "<a2ui-j", "son>\n[{...}]\n</a2ui-", "json>\nГотово.", "<a2ui>{}</a2ui>"]
+    text = "".join(flt.feed(chunk) for chunk in chunks) + flt.flush()
+    assert "<a2ui" not in text
+    assert "Вот сводка." in text and "Готово." in text
+    assert flt.saw_block
+
+
+def test_block_filter_keeps_plain_text():
+    from agui_a2ui_bridge import A2uiBlockFilter
+
+    flt = A2uiBlockFilter()
+    text = "".join(flt.feed(part) for part in ["Обычный ", "текст без ", "блоков"]) + flt.flush()
+    assert text == "Обычный текст без блоков"
+    assert not flt.saw_block
+
+
+def test_block_filter_drops_unclosed_block():
+    from agui_a2ui_bridge import A2uiBlockFilter
+
+    flt = A2uiBlockFilter()
+    text = "".join(flt.feed(part) for part in ["До.", "<a2ui-json>[{\"broken\":"]) + flt.flush()
+    assert text.strip() == "До."
+
+
 def test_action_absent_returns_none():
     assert action_to_text({"a2uiRendererCapabilities": {}}) is None
 
