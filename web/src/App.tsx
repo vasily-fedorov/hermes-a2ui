@@ -118,7 +118,7 @@ export function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || '');
   const [tokenInput, setTokenInput] = useState('');
   const [loginError, setLoginError] = useState('');
-  const [prompt, setPrompt] = useState('Покажи карточку со сводкой по полю: пшеница, 120 га, всхожесть 87%');
+  const [prompt, setPrompt] = useState('');
   const [screens, setScreens] = useState<Screen[]>([]);
   const [viewIndex, setViewIndex] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -174,6 +174,7 @@ export function App() {
   const send = useCallback(
     async (message: string, action?: unknown) => {
       if (!token) return;
+      if (!action) setPrompt('');
       const screenId = crypto.randomUUID().slice(0, 8);
       const liveProcessor = processorFor(screenId);
       // Каждый экран начинается с текущего состояния интерфейса: сервер присылает
@@ -410,6 +411,7 @@ export function App() {
         <input
           value={prompt}
           onChange={event => setPrompt(event.target.value)}
+          placeholder="Например: карточка поля — пшеница, 120 га, всхожесть 87%"
           style={{flex: 1, padding: 10, fontSize: 14, border: '1px solid #ccc', borderRadius: 8}}
         />
         <button type="submit" disabled={busy} style={{padding: '10px 18px', borderRadius: 8}}>
