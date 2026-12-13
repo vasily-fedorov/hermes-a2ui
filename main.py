@@ -304,6 +304,15 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                         yield event
                 if created and fresh_state is not None:
                     entry.state = fresh_state
+            if not entry.surfaces:
+                # У клиента ещё ничего не нарисовано: без этой подсказки модель присылает
+                # обновление данных несуществующей поверхности, и уходит лишний повтор.
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": "Сейчас у клиента нет ни одной поверхности: начни ответ с createSurface.",
+                    }
+                )
             for index in range(attempts):
                 outcome: dict[str, Any] = {"a2ui": 0, "rejected": 0, "error": None, "text": "", "first_surface_at": None}
                 message_id = f"msg_{uuid.uuid4().hex[:12]}"
