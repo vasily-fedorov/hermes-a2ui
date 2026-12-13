@@ -462,6 +462,8 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     }
                 )
             sent_text = ""
+            last_emitted = 0
+            any_dropped = False
             for index in range(attempts):
                 outcome: dict[str, Any] = {"a2ui": 0, "rejected": 0, "error": None, "text": "", "first_surface_at": None}
                 message_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -481,20 +483,8 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     sent_text = outcome["text"]
                 else:
                     sent_text += outcome.get("extra") or ""
-                if entry is None and outcome.get("dropped") and not outcome.get("emitted"):
-                    # Модель ответила только интерфейсом, а клиент его не отрисует:
-                    # не оставляем пустой ответ.
-                    note = (
-                        "Модель ответила только интерфейсом A2UI, а этот клиент его "
-                        "не поддерживает. Переформулируйте вопрос текстом."
-                    )
-                    sent_text = note
-                    for event in (
-                        _sse(TextMessageStartEvent(message_id=message_id)),
-                        _sse(TextMessageContentEvent(message_id=message_id, delta=note)),
-                        _sse(TextMessageEndEvent(message_id=message_id)),
-                    ):
-                        yield event
+                last_emitted = outcome.get("emitted") or 0
+                any_dropped = any_dropped or bool(outcome.get("dropped"))
                 last_text = outcome["text"]
                 log.info(
                     "thread %s: попытка %s — чанков %s, текста %s симв., a2ui=%s",
@@ -515,7 +505,17 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     ))
                     return
                 last_error = outcome.get("error")
-                if outcome["a2ui"] or not outcome["rejected"] or index == attempts - 1:
+                wants_plain_retry = (
+                    entry is None
+                    and outcome.get("dropped")
+                    and not outcome.get("emitted")
+                    and index < attempts - 1
+                )
+                if (
+                    outcome["a2ui"]
+                    or (not outcome["rejected"] and not wants_plain_retry)
+                    or index == attempts - 1
+                ):
                     if outcome["rejected"] and not outcome["a2ui"]:
                         # Блок так и не прошёл схему: по R5 это ошибка run, а не
                         # прикладное событие — клиент получает RUN_ERROR.
@@ -531,6 +531,18 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                 # Валидного интерфейса нет, блок отклонён — одна попытка починить.
                 METRICS.inc("a2ui_retries_total")
                 log.info("thread %s: автоповтор после отклонения: %s", thread_id, last_error)
+                if entry is None:
+                    # Клиенту интерфейс не нужен: просим модель ответить текстом.
+                    messages = base_messages + [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Ответь обычным текстом: без A2UI-блоков, тегов и JSON. "
+                                "Если нужен интерфейс — опиши его словами."
+                            ),
+                        }
+                    ]
+                    continue
                 messages = base_messages + [
                     {"role": "assistant", "content": last_text[-6000:]},
                     {
@@ -543,6 +555,20 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                         ),
                     },
                 ]
+            if entry is None and any_dropped and not last_emitted:
+                # Модель так и ответила одним интерфейсом: не оставляем пустой ответ.
+                note = (
+                    "Модель ответила только интерфейсом A2UI, а этот клиент его "
+                    "не поддерживает. Переформулируйте вопрос текстом."
+                )
+                note_id = f"msg_{uuid.uuid4().hex[:12]}"
+                for event in (
+                    _sse(TextMessageStartEvent(message_id=note_id)),
+                    _sse(TextMessageContentEvent(message_id=note_id, delta=note)),
+                    _sse(TextMessageEndEvent(message_id=note_id)),
+                ):
+                    yield event
+                last_text = last_text or note
     except HermesError as exc:
         log.error("thread %s: Hermes API %s: %s", thread_id, exc.status, exc.body[:300])
         METRICS.inc("a2ui_run_errors_total")
