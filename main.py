@@ -10,8 +10,9 @@ POST /awp  (alias: /ag-ui)  — RunAgentInput -> SSE с событиями AG-UI
 Поверхности A2UI едут в ACTIVITY_SNAPSHOT: content.a2ui_operations — массив
 операций createSurface / updateComponents / updateDataModel / deleteSurface,
 messageId = a2ui-surface-<surfaceId>, replace = true. Это конвенция референсной
-реализации @ag-ui/a2ui-middleware (AG-UI-привязка A2UI). CUSTOM оставлен только
-для прикладных событий адаптера (tool_progress, status, retry, a2ui_error).
+реализации @ag-ui/a2ui-middleware (AG-UI-привязка A2UI). Прогресс инструментов и
+статусы Hermes идут такими же activity с activityType hermes-progress /
+hermes-status. CUSTOM не отправляется вообще: ошибки — RUN_ERROR.
 """
 
 from __future__ import annotations
@@ -34,7 +35,6 @@ from pydantic import ValidationError
 
 from ag_ui.core import (
     ActivitySnapshotEvent,
-    CustomEvent,
     EventType,
     RunAgentInput,
     RunErrorEvent,
@@ -109,6 +109,22 @@ def _check_token(authorization: str | None) -> None:
 
 def _sse(event: Any) -> str:
     return ENCODER.encode(event)
+
+
+def activity_event(activity_type: str, content: dict[str, Any]) -> str:
+    """Служебная activity (прогресс инструмента, статус Hermes).
+
+    Штатное место в AG-UI для структурированного прогресса: `ACTIVITY_SNAPSHOT`
+    с собственным `activityType`, без CUSTOM.
+    """
+    return _sse(
+        ActivitySnapshotEvent(
+            message_id=activity_type,
+            activity_type=activity_type,
+            content=content,
+            replace=True,
+        )
+    )
 
 
 def common_prefix_length(left: str, right: str) -> int:
@@ -251,10 +267,19 @@ async def _attempt(
             if event_name == "__error__":
                 raise chunk
             if event_name == "hermes.tool.progress":
-                yield _sse(CustomEvent(name="tool_progress", value=chunk))
+                yield activity_event(
+                    "hermes-progress",
+                    {
+                        "tool": chunk.get("tool") or chunk.get("name") or "",
+                        "label": chunk.get("label") or chunk.get("text") or "",
+                        "status": chunk.get("status") or "",
+                    },
+                )
                 continue
             if event_name.startswith("hermes.status"):
-                yield _sse(CustomEvent(name="status", value=chunk))
+                yield activity_event(
+                    "hermes-status", {"text": chunk.get("text") or chunk.get("message") or ""}
+                )
                 continue
             delta = delta_of(chunk)
             if not delta:
@@ -451,12 +476,20 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                 last_error = outcome.get("error")
                 if outcome["a2ui"] or not outcome["rejected"] or index == attempts - 1:
                     if outcome["rejected"] and not outcome["a2ui"]:
-                        yield _sse(CustomEvent(name="a2ui_error", value={"message": last_error}))
+                        # Блок так и не прошёл схему: по R5 это ошибка run, а не
+                        # прикладное событие — клиент получает RUN_ERROR.
+                        METRICS.inc("a2ui_run_errors_total")
+                        yield _sse(
+                            RunErrorEvent(
+                                message=f"A2UI-блок не прошёл валидацию: {last_error}",
+                                code="a2ui_invalid_block",
+                            )
+                        )
+                        return
                     break
                 # Валидного интерфейса нет, блок отклонён — одна попытка починить.
                 METRICS.inc("a2ui_retries_total")
                 log.info("thread %s: автоповтор после отклонения: %s", thread_id, last_error)
-                yield _sse(CustomEvent(name="retry", value={"reason": last_error}))
                 messages = base_messages + [
                     {"role": "assistant", "content": last_text[-6000:]},
                     {

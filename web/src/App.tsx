@@ -5,7 +5,7 @@
  *  1. шлёт RunAgentInput с каталогом basic v1.0 в forwardedProps;
  *  2. читает SSE и раскладывает события AG-UI:
  *       TEXT_MESSAGE_CONTENT -> текст в лог,
- *       CUSTOM(name="a2ui")  -> processor.processMessages([message]),
+ *       ACTIVITY_SNAPSHOT    -> processor.processMessages(operations),
  *       RUN_ERROR            -> в лог ошибок;
  *  3. рисует surface через <A2uiSurface>.
  *
@@ -241,49 +241,33 @@ export function App() {
                 patchScreen(screenId, s => ({...s, text: collected}));
                 break;
               case 'ACTIVITY_SNAPSHOT': {
-                // Поверхности A2UI: activityType="a2ui-surface",
-                // content.a2ui_operations — массив операций в порядке применения.
-                if (event.activityType !== 'a2ui-surface') break;
-                const operations = event.content?.a2ui_operations;
-                if (!Array.isArray(operations)) break;
-                for (const operation of operations) {
-                  applyA2ui(liveProcessor, operation);
-                  patchScreen(screenId, s => ({...s, messages: [...s.messages, operation]}));
-                }
-                break;
-              }
-              case 'CUSTOM':
-                if (event.name === 'tool_progress') {
-                  const progress = event.value || {};
+                // A2UI: activityType="a2ui-surface", content.a2ui_operations — массив.
+                // Прогресс и статусы Hermes — такие же activity со своими типами.
+                if (event.activityType === 'a2ui-surface') {
+                  const operations = event.content?.a2ui_operations;
+                  if (!Array.isArray(operations)) break;
+                  for (const operation of operations) {
+                    applyA2ui(liveProcessor, operation);
+                    patchScreen(screenId, s => ({...s, messages: [...s.messages, operation]}));
+                  }
+                } else if (event.activityType === 'hermes-progress') {
+                  const progress = event.content || {};
                   patchScreen(screenId, s => ({
                     ...s,
                     status:
                       progress.status === 'completed'
                         ? 'думаю…'
-                        : `${progress.emoji || ''} ${progress.tool}: ${progress.label || ''}`.trim(),
+                        : `${progress.tool || ''}: ${progress.label || ''}`.trim(),
                   }));
-                } else if (event.name === 'status') {
-                  const payload = event.value || {};
+                } else if (event.activityType === 'hermes-status') {
+                  const payload = event.content || {};
                   patchScreen(screenId, s => ({
                     ...s,
-                    status: payload.text || payload.message || 'работаю…',
-                  }));
-                } else if (event.name === 'retry') {
-                  patchScreen(screenId, s => ({...s, status: 'пересобираю интерфейс…'}));
-                } else if (event.name === 'a2ui_reset') {
-                  for (const surface of Array.from(liveProcessor.model.surfacesMap.keys())) {
-                    liveProcessor.model.deleteSurface(surface);
-                  }
-                  patchScreen(screenId, s => ({...s, messages: []}));
-                } else if (event.name === 'a2ui_error') {
-                  patchScreen(screenId, s => ({
-                    ...s,
-                    error: `Блок интерфейса не прошёл валидацию: ${
-                      event.value?.message || 'ошибка схемы'
-                    }. Данные — текстом ниже.`,
+                    status: payload.text || 'работаю…',
                   }));
                 }
                 break;
+              }
               case 'RUN_ERROR':
                 patchScreen(screenId, s => ({...s, error: `${event.code}: ${event.message}`}));
                 break;

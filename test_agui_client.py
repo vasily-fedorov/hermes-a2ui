@@ -126,10 +126,7 @@ def main() -> int:
                         activities.append(message_id)
                         a2ui_messages.extend(operations)
                 elif kind == "CUSTOM":
-                    if event.get("name") == "a2ui":
-                        errors.append("CUSTOM(name=a2ui) вместо ACTIVITY_SNAPSHOT")
-                    elif event.get("name") == "a2ui_error":
-                        errors.append(f"A2UI блок отклонён: {event.get('value')}")
+                    errors.append(f"CUSTOM запрещён, получено name={event.get('name')!r}")
                 elif kind == "RUN_ERROR":
                     errors.append(f"RUN_ERROR {event.get('code')}: {event.get('message')}")
                 elif kind == "RUN_FINISHED":

@@ -94,11 +94,12 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python mai
 | `RUN_STARTED` / `RUN_FINISHED` | границы run |
 | `TEXT_MESSAGE_START/CONTENT/END` | текст модели вне блоков A2UI |
 | `ACTIVITY_SNAPSHOT{messageId:"a2ui-surface-<id>", activityType:"a2ui-surface", content:{a2ui_operations:[...]}, replace:true}` | A2UI-операции поверхностями: одна activity на поверхность, операции массивом в порядке применения |
-| `CUSTOM{name:"a2ui_error"}` | блок отклонён схемой (в лог, поток не рвётся) |
-| `CUSTOM{name:"retry"}` | автоповтор после отклонённого блока |
-| `CUSTOM{name:"a2ui_reset"}` | поток восстановлен из хранилища: клиент должен очистить поверхности |
-| `TOOL_CALL_START/ARGS/END` | агент пошёл в инструмент |
-| `RUN_ERROR` | ошибка Hermes, `approval_required`, битый ввод |
+| `ACTIVITY_SNAPSHOT{activityType:"hermes-progress", content:{tool,label,status}}` | агент пошёл в инструмент (показывать статусом) |
+| `ACTIVITY_SNAPSHOT{activityType:"hermes-status", content:{text}}` | служебный статус Hermes |
+| `TOOL_CALL_START/ARGS/END` | обычные вызовы инструментов |
+| `RUN_ERROR` | ошибка: `a2ui_invalid_block` (блок не прошёл схему после повтора), `approval_required`, `hermes_401`, битый ввод |
+
+`CUSTOM`-события адаптер не отправляет вообще: всё, что не текст, — activity или ошибка.
 
 ## Надёжность и состояние
 

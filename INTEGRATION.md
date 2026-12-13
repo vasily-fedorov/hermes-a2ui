@@ -56,14 +56,14 @@ Accept: text/event-stream
 | `RUN_STARTED` | создать сообщение ассистента, запомнить `threadId`/`runId` |
 | `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT{delta}` / `TEXT_MESSAGE_END` | копить и показывать текст |
 | `ACTIVITY_SNAPSHOT{messageId, activityType:"a2ui-surface", content:{a2ui_operations:[…]}, replace:true}` | применить операции A2UI по порядку; `replace: true` — новое содержимое этой activity заменяет прежнее |
-| `CUSTOM{name:"a2ui_reset"}` | почистить все поверхности перед восстановлением |
-| `CUSTOM{name:"a2ui_error", value:{message}}` | показать, что блок не прошёл схему |
-| `CUSTOM{name:"retry"}` | сервер переспрашивает модель, показать «пересобираю» |
-| `CUSTOM{name:"tool_progress", value:{tool,label,status}}` | показать, чем занят агент |
-| `CUSTOM{name:"status", value:{...}}` | служебный статус Hermes |
+| `ACTIVITY_SNAPSHOT{activityType:"hermes-progress", content:{tool,label,status}}` | показать, чем занят агент |
+| `ACTIVITY_SNAPSHOT{activityType:"hermes-status", content:{text}}` | служебный статус Hermes |
 | `TOOL_CALL_START/ARGS/END` | обычные вызовы инструментов |
 | `RUN_FINISHED` | закрыть сообщение |
-| `RUN_ERROR{code,message}` | показать ошибку (`approval_required`, `hermes_401`, …) |
+| `RUN_ERROR{code,message}` | показать ошибку: `a2ui_invalid_block`, `approval_required`, `hermes_401`, `invalid_request` |
+
+`CUSTOM` не отправляется. Восстановление поверхностей после перезагрузки — `deleteSurface`
+первой операцией в activity, отдельного сигнала «очисти всё» нет.
 
 `messageId` activity стабилен для поверхности (`a2ui-surface-<surfaceId>`), поэтому
 обновления одной поверхности приходят под одним и тем же `messageId`.
