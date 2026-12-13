@@ -51,6 +51,8 @@ from ag_ui.encoder import EventEncoder
 from a2ui.agent import A2uiPart, ErrorPart, TextPart
 
 from agui_a2ui_bridge import (
+    CATALOG_ID,
+    GENERATOR,
     BridgeError,
     ThreadRegistry,
     build_hermes_messages,
@@ -94,6 +96,8 @@ app.add_middleware(
 REGISTRY = ThreadRegistry()
 STORE = ThreadStore()
 ENCODER = EventEncoder()
+# Каталог по умолчанию: нужен, чтобы разбирать текст даже в режиме без поверхностей.
+DEFAULT_CAPABILITIES = {"1.0": {"supportedCatalogIds": [CATALOG_ID]}}
 
 
 def _check_token(authorization: str | None) -> None:
@@ -105,6 +109,15 @@ def _check_token(authorization: str | None) -> None:
 
 def _sse(event: Any) -> str:
     return ENCODER.encode(event)
+
+
+def common_prefix_length(left: str, right: str) -> int:
+    """Длина общего префикса: сколько символов повторной попытки уже показано."""
+    limit = min(len(left), len(right))
+    index = 0
+    while index < limit and left[index] == right[index]:
+        index += 1
+    return index
 
 
 def snapshot_events(payloads: list[dict[str, Any]]) -> list[str]:
@@ -143,11 +156,22 @@ async def _attempt(
     message_id: str,
     outcome: dict[str, Any],
     *,
-    parse_a2ui: bool = True,
+    emit_a2ui: bool = True,
+    buffer_text: bool = False,
+    already_sent: str = "",
 ) -> AsyncIterator[str]:
-    """Одна попытка: поток Hermes -> события AG-UI; итог складывает в outcome."""
+    """Одна попытка: поток Hermes -> события AG-UI; итог складывает в outcome.
+
+    `emit_a2ui=False` — режим без поверхностей: блоки A2UI из текста вырезаются
+    (в текст они попадать не должны), активности не отправляются.
+    `buffer_text=True` — текст повторной попытки копится и отдаётся в конце без
+    уже показанного префикса, иначе ответ дублируется.
+    """
     text_open = False
     tools: dict[int, dict[str, str]] = {}
+    pending: list[str] = []
+    state = entry.state if entry is not None else processor.create_state()
+    surface_ids: set[str] = entry.surfaces if entry is not None else set()
 
     def close_text() -> list[str]:
         nonlocal text_open
@@ -169,11 +193,17 @@ async def _attempt(
 
     def handle_part(part: Any) -> list[str]:
         if isinstance(part, TextPart):
+            if buffer_text:
+                pending.append(part.text)
+                return []
             return text_events(part.text)
         if isinstance(part, A2uiPart):
+            if not emit_a2ui:
+                # Клиент не предлагал A2UI: разметку выбрасываем, текст не засоряем.
+                return close_text()
             events = close_text()
             payloads = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
-            outgoing = normalize_messages(payloads, entry.surfaces)
+            outgoing = normalize_messages(payloads, surface_ids)
             events.extend(snapshot_events(outgoing))
             outcome["a2ui"] += len(outgoing)
             if outgoing and outcome.get("first_surface_at") is None:
@@ -190,11 +220,7 @@ async def _attempt(
             return []
         return []
 
-    stream = (
-        processor.open_stream(wrapped=True, state=entry.state, after_rejected_block="continue")
-        if parse_a2ui
-        else None
-    )
+    stream = processor.open_stream(wrapped=True, state=state, after_rejected_block="continue")
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
     async def pump() -> None:
@@ -257,17 +283,18 @@ async def _attempt(
             content = delta.get("content")
             if content:
                 outcome["text"] += content
-                if stream is None:
-                    for event in text_events(content):
+                for part in stream.feed(content):
+                    for event in handle_part(part):
                         yield event
-                else:
-                    for part in stream.feed(content):
-                        for event in handle_part(part):
-                            yield event
-        if stream is not None:
-            for part in stream.close():
-                for event in handle_part(part):
-                    yield event
+        for part in stream.close():
+            for event in handle_part(part):
+                yield event
+        if buffer_text and pending:
+            joined = "".join(pending)
+            rest = joined[common_prefix_length(joined, already_sent) :]
+            outcome["extra"] = rest
+            for event in text_events(rest):
+                yield event
     finally:
         pump_task.cancel()
         for event in close_text():
@@ -304,7 +331,13 @@ def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str
             parsed.extend(
                 message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui
             )
-    events = snapshot_events(parsed)
+    # Повторный показ начинается с deleteSurface для тех же поверхностей:
+    # клиенту не нужно отдельного сигнала «очисти всё» — операция в activity.
+    resets = [
+        {"version": "1.0", "deleteSurface": {"surfaceId": surface_id}}
+        for surface_id in sorted(entry.surfaces)
+    ]
+    events = snapshot_events(resets + parsed)
     if not events:
         return [], None
     entry.surfaces = known
@@ -336,8 +369,11 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
         capabilities = read_capabilities(forwarded)
         if capabilities is None:
             # Клиент не предложил каталог: по спецификации A2UI это не ошибка,
-            # отвечаем обычным текстом без поверхностей.
+            # отвечаем обычным текстом без поверхностей. Процессор нужен только
+            # чтобы вырезать A2UI-разметку из текста, если модель её всё же вставит.
             messages = build_plain_messages(run_input.messages, forwarded)
+            processor = GENERATOR.create_processor(DEFAULT_CAPABILITIES)
+            entry = None
         else:
             processor, entry, created = REGISTRY.processor(thread_id, capabilities)
             messages = build_hermes_messages(processor, run_input.messages, forwarded)
@@ -362,12 +398,16 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
         async with (entry.lock if entry is not None else contextlib.nullcontext()):
             if entry is not None and (created or replay_requested):
                 replay, fresh_state = _replay_events(processor, entry, thread_id)
-                if replay:
-                    yield _sse(CustomEvent(name="a2ui_reset", value={}))
-                    for event in replay:
-                        yield event
+                for event in replay:
+                    yield event
                 if created and fresh_state is not None:
                     entry.state = fresh_state
+            if entry is not None:
+                # После восстановления список поверхностей изменился — собираем
+                # сообщения заново, чтобы модель знала, что уже нарисовано.
+                messages = build_hermes_messages(
+                    processor, run_input.messages, forwarded, entry.surfaces
+                )
             if entry is not None and not entry.surfaces:
                 # У клиента ещё ничего не нарисовано: без этой подсказки модель присылает
                 # обновление данных несуществующей поверхности, и уходит лишний повтор.
@@ -377,6 +417,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                         "content": "Сейчас у клиента нет ни одной поверхности: начни ответ с createSurface.",
                     }
                 )
+            sent_text = ""
             for index in range(attempts):
                 outcome: dict[str, Any] = {"a2ui": 0, "rejected": 0, "error": None, "text": "", "first_surface_at": None}
                 message_id = f"msg_{uuid.uuid4().hex[:12]}"
@@ -387,9 +428,15 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     messages,
                     message_id,
                     outcome,
-                    parse_a2ui=entry is not None,
+                    emit_a2ui=entry is not None,
+                    buffer_text=index > 0,
+                    already_sent=sent_text,
                 ):
                     yield event
+                if index == 0:
+                    sent_text = outcome["text"]
+                else:
+                    sent_text += outcome.get("extra") or ""
                 last_text = outcome["text"]
                 all_payloads.extend(outcome.get("payloads") or [])
                 if outcome.get("first_surface_at") and first_surface_at is None:

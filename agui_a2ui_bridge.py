@@ -319,9 +319,22 @@ def normalize_messages(payloads: list[dict[str, Any]], known: set[str]) -> list[
         surface_id = None
         if isinstance(created, dict):
             surface_id = created.get("surfaceId")
-            if surface_id:
-                known.add(surface_id)
-            out.append(message)
+            if surface_id and surface_id in known:
+                # Поверхность уже есть у клиента: создание превращаем в обновление,
+                # иначе рендерер отвечает «Surface already exists».
+                out.append(
+                    {
+                        "version": message.get("version", "1.0"),
+                        "updateComponents": {
+                            "surfaceId": surface_id,
+                            "components": created.get("components") or [],
+                        },
+                    }
+                )
+            else:
+                if surface_id:
+                    known.add(surface_id)
+                out.append(message)
         elif isinstance(updated, dict):
             surface_id = updated.get("surfaceId")
             if surface_id and surface_id not in known:
@@ -353,6 +366,7 @@ def build_hermes_messages(
     processor: A2uiRequestProcessor,
     agui_messages: list[Any],
     forwarded_props: Any,
+    known_surfaces: set[str] | None = None,
 ) -> list[dict[str, str]]:
     messages = [{"role": "system", "content": build_system_prompt(processor)}]
     if isinstance(forwarded_props, dict) and forwarded_props.get("a2uiNewSurface"):
@@ -363,6 +377,18 @@ def build_hermes_messages(
                 "content": (
                     "Для этого ответа создай НОВЫЙ surfaceId (уникальный для ответа, "
                     "например s_<короткий номер>) и не изменяй поверхности из прошлых ответов."
+                ),
+            }
+        )
+    if known_surfaces:
+        # Поверхности уже отрисованы клиенту: повторный createSurface рендерер отвергнет.
+        messages.append(
+            {
+                "role": "system",
+                "content": (
+                    "Эти поверхности уже показаны клиенту: "
+                    + ", ".join(sorted(known_surfaces))
+                    + ". Не создавай их заново — меняй через updateComponents и updateDataModel."
                 ),
             }
         )

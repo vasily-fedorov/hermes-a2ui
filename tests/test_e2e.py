@@ -196,8 +196,15 @@ def test_surface_restored_from_store(tmp_path):
     with _servers("text_and_ui", str(tmp_path)) as base:
         first = _events(base, _body("thr_persist"))
         assert _activities(first)
-    with _servers("text_and_ui", str(tmp_path)) as base2:
+    with _servers("update_only", str(tmp_path)) as base2:
         second = _events(base2, _body("thr_persist"))
-        names = _customs(second)
-        assert "a2ui_reset" in names, names
-        assert _activities(second), names
+        operations = [
+            operation
+            for event in _activities(second)
+            for operation in (event.get("content") or {}).get("a2ui_operations", [])
+        ]
+        kinds = [next(key for key in operation if key != "version") for operation in operations]
+        # Восстановление: поверхность создаётся заново, затем модель её обновляет.
+        assert "createSurface" in kinds, kinds
+        assert "updateDataModel" in kinds, kinds
+        assert "a2ui_error" not in _customs(second), _customs(second)

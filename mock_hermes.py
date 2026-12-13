@@ -62,6 +62,11 @@ async def chat_completions(request: Request) -> Any:
     elif mode == "invalid_once":
         # Первый ответ — битый блок (ссылка на несуществующий компонент), второй — валидный.
         response_text = TEXT_HEAD + (BAD_BLOCK if _calls == 1 else _block()) + TEXT_TAIL
+    elif mode == "update_only":
+        # Хорошая модель: поверхность уже показана, отвечаем обновлением данных.
+        response_text = TEXT_HEAD + "<a2ui-json>\n" + json.dumps([
+            {"version": "1.0", "updateDataModel": {"surfaceId": "gallery-stats-card", "path": "/title", "value": "Обновлено"}}
+        ], ensure_ascii=False) + "\n</a2ui-json>" + TEXT_TAIL
     elif mode == "approval":
         response_text = "Надо подтверждение."
     elif mode == "echo_user":
