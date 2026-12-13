@@ -75,8 +75,17 @@ agents:
 
 ```bash
 hermes-a2ui serve --agents-file agents.yaml --port 8090
-curl -H 'Authorization: Bearer <токен>' -X POST http://127.0.0.1:8090/awp -d @body.json
-curl -H 'Authorization: Bearer <токен>' -X POST http://127.0.0.1:8090/a/coder/awp -d @body.json
+```
+
+Два равноправных способа позвать агента (достаточно первого):
+
+```bash
+# 1. Один адрес на всех: агент определяется токеном
+curl -H 'Authorization: Bearer <токен-кодера>' -X POST http://127.0.0.1:8090/awp -d @body.json
+
+# 2. Явный маршрут: удобно, когда клиенту нужен свой URL на агента
+curl -H 'Authorization: Bearer <токен-кодера>' -X POST http://127.0.0.1:8090/a/coder/awp -d @body.json
+
 curl http://127.0.0.1:8090/agents      # id/url/наличие авторизации, без ключей и токенов
 ```
 

@@ -1,14 +1,18 @@
 # Один адаптер на несколько Hermes-агентов.
 # Токен клиента однозначно определяет агента: чужой токен не пройдёт.
+#
+# url — это адрес самого Hermes-агента (его OpenAI-совместимый API), а не
+# клиентский адрес адаптера. В compose это имя сервиса; на одной машине может
+# быть 127.0.0.1:8642 у всех — тогда агенты отличаются только токеном.
 agents:
   - id: alisa
     url: http://hermes-alisa:8642
     env_file: /config/alisa.env      # файл с API_SERVER_KEY=<ключ>
     token: <токен для клиентов Алисы>
-    state_dir: /data/state/alisa
+    state_dir: /data/state/alisa     # необязательно: по умолчанию /data/state/<id>
 
   - id: coder
     url: http://hermes-coder:8642
-    api_key: <ключ API_SERVER_KEY кодер-агента>
+    env_file: /config/coder.env
     token: <токен для клиентов кодера>
-    model: hermes-default
+    model: hermes-default            # необязательно
