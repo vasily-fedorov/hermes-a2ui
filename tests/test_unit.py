@@ -37,10 +37,22 @@ def test_capabilities_bare_form_wrapped_to_10():
     assert caps["1.0"]["supportedCatalogIds"] == [CATALOG_ID]
 
 
-def test_capabilities_missing_raises():
-    with pytest.raises(BridgeError) as err:
-        read_capabilities({})
-    assert err.value.code == "no_capabilities"
+def test_capabilities_missing_is_none():
+    # По спецификации A2UI отсутствие capabilities — «рендерер не предлагает
+    # A2UI в этом ходе»: не ошибка, отвечаем текстом.
+    assert read_capabilities({}) is None
+    assert read_capabilities(None) is None
+
+
+def test_capabilities_only_v09_is_none():
+    caps = read_capabilities(
+        {
+            "a2uiClientCapabilities": {
+                "v0.9": {"supportedCatalogIds": ["https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"]}
+            }
+        }
+    )
+    assert caps is None
 
 
 def test_history_drops_system_and_flattens_tool():
@@ -65,6 +77,40 @@ def test_action_to_text_has_surface_and_payload():
     assert "surfaceId: main" in text
     assert "компонент: btn" in text
     assert "'x': 1" in text
+
+
+def test_action_to_text_canonical_user_action():
+    # Канон референсной реализации: a2uiAction.userAction.
+    text = action_to_text(
+        {
+            "a2uiAction": {
+                "userAction": {
+                    "name": "order_submit",
+                    "surfaceId": "order_form",
+                    "sourceComponentId": "submit_btn",
+                    "timestamp": "2026-12-13T14:00:00Z",
+                    "context": {"client": "Ромашка"},
+                }
+            }
+        }
+    )
+    assert text is not None
+    assert "order_submit" in text
+    assert "surfaceId: order_form" in text
+    assert "Ромашка" in text
+
+
+def test_group_operations_one_group_per_surface():
+    from agui_a2ui_bridge import group_operations
+
+    payloads = [
+        {"version": "1.0", "createSurface": {"surfaceId": "a", "components": []}},
+        {"version": "1.0", "updateDataModel": {"surfaceId": "a", "path": "/x", "value": 1}},
+        {"version": "1.0", "createSurface": {"surfaceId": "b", "components": []}},
+    ]
+    groups = group_operations(payloads)
+    assert [surface for surface, _ in groups] == ["a", "b"]
+    assert len(groups[0][1]) == 2
 
 
 def test_action_absent_returns_none():

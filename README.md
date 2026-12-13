@@ -4,12 +4,13 @@
 Клиент присылает `RunAgentInput` (спецификация AG-UI) со своим каталогом
 компонентов, сервер собирает по нему системную инструкцию, гонит запрос в
 Hermes и отдаёт поток событий AG-UI: текст — обычными `TEXT_MESSAGE_*`,
-интерфейс — событиями `CUSTOM(name="a2ui")` с сообщениями A2UI v1.0.
+интерфейс — событием `ACTIVITY_SNAPSHOT` (`activityType: "a2ui-surface"`),
+внутри которого массив операций A2UI v1.0.
 
 ```
 рендерер ──POST /awp (RunAgentInput)──▶ адаптер ──/v1/chat/completions──▶ Hermes
    ▲                                      │
-   └──── SSE: RUN_STARTED, TEXT_MESSAGE_*, CUSTOM(a2ui), RUN_FINISHED ───┘
+   └──── SSE: RUN_STARTED, TEXT_MESSAGE_*, ACTIVITY_SNAPSHOT, RUN_FINISHED ───┘
 ```
 
 ## Что берётся из SDK, а что написано здесь
@@ -61,17 +62,30 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python mai
         "inlineCatalogs": []
       }
     },
-    // клик в виджете — следующим run-ом
-    "a2uiAction": {"name": "submit", "surfaceId": "main", "sourceComponentId": "btn_save", "payload": {}}
+    // клик в виджете — следующим run-ом, каноническая форма
+    "a2uiAction": {
+      "userAction": {
+        "name": "submit",
+        "surfaceId": "main",
+        "sourceComponentId": "btn_save",
+        "timestamp": "2026-12-13T14:00:00Z",
+        "context": {}
+      }
+    }
   }
 }
 ```
 
+Плоская форма (`"a2uiAction": {"name": ..., "surfaceId": ...}`) тоже принимается —
+это legacy-формат этого сервера, в лог пишется предупреждение.
+
 Каталог: по умолчанию официальный **basic v1.0** (18 компонентов, файл
 `catalogs/basic_v1.json`). Свой каталог можно прислать в `inlineCatalogs` —
 сервер стартует с `accepts_inline_catalogs=True`. Ключ `a2uiClientCapabilities`
-(v0.9) принимается как fallback, но каталог сервера — v1.0, поэтому v0.9-рендерер
-получит `RUN_ERROR`.
+принимается наравне с `a2uiRendererCapabilities`; запись `"1.0"` внутри —
+обязательное условие генерации поверхностей. Если capabilities нет вообще или
+в них только `v0.9`, сервер отвечает обычным текстом без A2UI (это не ошибка
+по спецификации A2UI).
 
 ## События
 
@@ -79,7 +93,7 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python mai
 |---|---|
 | `RUN_STARTED` / `RUN_FINISHED` | границы run |
 | `TEXT_MESSAGE_START/CONTENT/END` | текст модели вне блоков A2UI |
-| `CUSTOM{name:"a2ui", value:{version, createSurface|updateComponents|updateDataModel|deleteSurface}}` | на каждое A2UI-сообщение, по мере разбора потока |
+| `ACTIVITY_SNAPSHOT{messageId:"a2ui-surface-<id>", activityType:"a2ui-surface", content:{a2ui_operations:[...]}, replace:true}` | A2UI-операции поверхностями: одна activity на поверхность, операции массивом в порядке применения |
 | `CUSTOM{name:"a2ui_error"}` | блок отклонён схемой (в лог, поток не рвётся) |
 | `CUSTOM{name:"retry"}` | автоповтор после отклонённого блока |
 | `CUSTOM{name:"a2ui_reset"}` | поток восстановлен из хранилища: клиент должен очистить поверхности |
@@ -134,7 +148,7 @@ cd web && npm install && npm run dev   # http://127.0.0.1:5173, прокси /aw
 
 Официальный shell-сэмпл A2UI (`samples/client/react/shell` из репозитория
 a2ui-project) работает по **A2A**, не по AG-UI: как готовый рендерер он не годится,
-пока не заменить ему транспорт на события `CUSTOM(a2ui)`.
+пока не заменить ему транспорт на события `ACTIVITY_SNAPSHOT(a2ui-surface)`.
 
 ## Найдено при сборке (не очевидно из ТЗ)
 

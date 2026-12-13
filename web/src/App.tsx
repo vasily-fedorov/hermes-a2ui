@@ -240,11 +240,20 @@ export function App() {
                 collected += event.delta || '';
                 patchScreen(screenId, s => ({...s, text: collected}));
                 break;
+              case 'ACTIVITY_SNAPSHOT': {
+                // Поверхности A2UI: activityType="a2ui-surface",
+                // content.a2ui_operations — массив операций в порядке применения.
+                if (event.activityType !== 'a2ui-surface') break;
+                const operations = event.content?.a2ui_operations;
+                if (!Array.isArray(operations)) break;
+                for (const operation of operations) {
+                  applyA2ui(liveProcessor, operation);
+                  patchScreen(screenId, s => ({...s, messages: [...s.messages, operation]}));
+                }
+                break;
+              }
               case 'CUSTOM':
-                if (event.name === 'a2ui') {
-                  applyA2ui(liveProcessor, event.value);
-                  patchScreen(screenId, s => ({...s, messages: [...s.messages, event.value]}));
-                } else if (event.name === 'tool_progress') {
+                if (event.name === 'tool_progress') {
                   const progress = event.value || {};
                   patchScreen(screenId, s => ({
                     ...s,

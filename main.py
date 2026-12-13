@@ -5,12 +5,19 @@ POST /awp  (alias: /ag-ui)  — RunAgentInput -> SSE с событиями AG-UI
 
 Порядок событий в потоке (по спецификации AG-UI):
   RUN_STARTED -> TEXT_MESSAGE_START/CONTENT/END, TOOL_CALL_START/ARGS/END,
-  CUSTOM(name="a2ui") на каждое A2UI-сообщение -> RUN_FINISHED | RUN_ERROR
+  ACTIVITY_SNAPSHOT(activityType="a2ui-surface") на поверхность -> RUN_FINISHED | RUN_ERROR
+
+Поверхности A2UI едут в ACTIVITY_SNAPSHOT: content.a2ui_operations — массив
+операций createSurface / updateComponents / updateDataModel / deleteSurface,
+messageId = a2ui-surface-<surfaceId>, replace = true. Это конвенция референсной
+реализации @ag-ui/a2ui-middleware (AG-UI-привязка A2UI). CUSTOM оставлен только
+для прикладных событий адаптера (tool_progress, status, retry, a2ui_error).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -21,10 +28,12 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from ag_ui.core import (
+    ActivitySnapshotEvent,
     CustomEvent,
     EventType,
     RunAgentInput,
@@ -45,6 +54,8 @@ from agui_a2ui_bridge import (
     BridgeError,
     ThreadRegistry,
     build_hermes_messages,
+    build_plain_messages,
+    group_operations,
     normalize_messages,
     read_capabilities,
 )
@@ -68,7 +79,18 @@ SESSION_PREFIX = os.environ.get("A2UI_SESSION_PREFIX", "a2ui-")
 # новые при перезагрузке), "client" — как прислал клиент в threadId.
 THREAD_KEY_MODE = os.environ.get("A2UI_THREAD_KEY", "token").strip().lower()
 
-app = FastAPI(title="AG-UI + A2UI adapter for Hermes Agent", version="0.2.0")
+app = FastAPI(title="AG-UI + A2UI adapter for Hermes Agent", version="0.3.0")
+# Расширение-рендерер обращается к серверу напрямую из браузера (Origin:
+# chrome-extension://...), поэтому CORS нужен. Без credentials — токен идёт
+# заголовком Authorization, куки не используются.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
+)
 REGISTRY = ThreadRegistry()
 STORE = ThreadStore()
 ENCODER = EventEncoder()
@@ -85,6 +107,27 @@ def _sse(event: Any) -> str:
     return ENCODER.encode(event)
 
 
+def snapshot_events(payloads: list[dict[str, Any]]) -> list[str]:
+    """A2UI-операции -> ACTIVITY_SNAPSHOT, по одной на поверхность.
+
+    `messageId` стабилен для поверхности, `replace: true` — каждое событие
+    заменяет предыдущее содержимое этой activity целиком.
+    """
+    events: list[str] = []
+    for surface_id, operations in group_operations(payloads):
+        events.append(
+            _sse(
+                ActivitySnapshotEvent(
+                    message_id=f"a2ui-surface-{surface_id}",
+                    activity_type="a2ui-surface",
+                    content={"a2ui_operations": operations},
+                    replace=True,
+                )
+            )
+        )
+    return events
+
+
 def resolve_thread(thread_id: str, token: str | None) -> str:
     """Ключ потока: по токену (один токен = одна сессия) или как дал клиент."""
     if THREAD_KEY_MODE == "token" and token:
@@ -99,6 +142,8 @@ async def _attempt(
     messages: list[dict[str, str]],
     message_id: str,
     outcome: dict[str, Any],
+    *,
+    parse_a2ui: bool = True,
 ) -> AsyncIterator[str]:
     """Одна попытка: поток Hermes -> события AG-UI; итог складывает в outcome."""
     text_open = False
@@ -111,27 +156,28 @@ async def _attempt(
         text_open = False
         return [_sse(TextMessageEndEvent(message_id=message_id))]
 
-    def handle_part(part: Any) -> list[str]:
+    def text_events(text: str) -> list[str]:
         nonlocal text_open
+        if not text:
+            return []
+        events = []
+        if not text_open:
+            text_open = True
+            events.append(_sse(TextMessageStartEvent(message_id=message_id)))
+        events.append(_sse(TextMessageContentEvent(message_id=message_id, delta=text)))
+        return events
+
+    def handle_part(part: Any) -> list[str]:
         if isinstance(part, TextPart):
-            if not part.text:
-                return []
-            events = []
-            if not text_open:
-                text_open = True
-                events.append(_sse(TextMessageStartEvent(message_id=message_id)))
-            events.append(_sse(TextMessageContentEvent(message_id=message_id, delta=part.text)))
-            return events
+            return text_events(part.text)
         if isinstance(part, A2uiPart):
             events = close_text()
             payloads = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
             outgoing = normalize_messages(payloads, entry.surfaces)
-            for payload in outgoing:
-                events.append(_sse(CustomEvent(name="a2ui", value=payload)))
-                outcome["a2ui"] += 1
-                METRICS.inc("a2ui_a2ui_messages_total")
-                if outcome.get("first_surface_at") is None:
-                    outcome["first_surface_at"] = time.monotonic()
+            events.extend(snapshot_events(outgoing))
+            outcome["a2ui"] += len(outgoing)
+            if outgoing and outcome.get("first_surface_at") is None:
+                outcome["first_surface_at"] = time.monotonic()
             outcome.setdefault("payloads", []).extend(outgoing)
             return events
         if isinstance(part, ErrorPart):
@@ -144,7 +190,11 @@ async def _attempt(
             return []
         return []
 
-    stream = processor.open_stream(wrapped=True, state=entry.state, after_rejected_block="continue")
+    stream = (
+        processor.open_stream(wrapped=True, state=entry.state, after_rejected_block="continue")
+        if parse_a2ui
+        else None
+    )
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
     async def pump() -> None:
@@ -207,12 +257,17 @@ async def _attempt(
             content = delta.get("content")
             if content:
                 outcome["text"] += content
-                for part in stream.feed(content):
-                    for event in handle_part(part):
+                if stream is None:
+                    for event in text_events(content):
                         yield event
-        for part in stream.close():
-            for event in handle_part(part):
-                yield event
+                else:
+                    for part in stream.feed(content):
+                        for event in handle_part(part):
+                            yield event
+        if stream is not None:
+            for part in stream.close():
+                for event in handle_part(part):
+                    yield event
     finally:
         pump_task.cancel()
         for event in close_text():
@@ -238,6 +293,7 @@ def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str
     payloads = normalize_messages(payloads, known)
     block = "<a2ui-json>\n" + json.dumps(payloads, ensure_ascii=False) + "\n</a2ui-json>"
     events: list[str] = []
+    parsed: list[dict[str, Any]] = []
     try:
         parts = processor.parse_response(block, True, state=fresh)
     except Exception as exc:  # noqa: BLE001 — сохранённое могло устареть
@@ -245,9 +301,10 @@ def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str
         return [], None
     for part in parts:
         if isinstance(part, A2uiPart):
-            outgoing = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
-            for payload in outgoing:
-                events.append(_sse(CustomEvent(name="a2ui", value=payload)))
+            parsed.extend(
+                message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui
+            )
+    events = snapshot_events(parsed)
     if not events:
         return [], None
     entry.surfaces = known
@@ -273,10 +330,17 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
 
     forwarded = raw.get("forwardedProps")
     replay_requested = bool(isinstance(forwarded, dict) and forwarded.get("a2uiReplay"))
+    processor = entry = None
+    created = False
     try:
         capabilities = read_capabilities(forwarded)
-        processor, entry, created = REGISTRY.processor(thread_id, capabilities)
-        messages = build_hermes_messages(processor, run_input.messages, forwarded)
+        if capabilities is None:
+            # Клиент не предложил каталог: по спецификации A2UI это не ошибка,
+            # отвечаем обычным текстом без поверхностей.
+            messages = build_plain_messages(run_input.messages, forwarded)
+        else:
+            processor, entry, created = REGISTRY.processor(thread_id, capabilities)
+            messages = build_hermes_messages(processor, run_input.messages, forwarded)
     except BridgeError as exc:
         log.warning("thread %s: %s", thread_id, exc)
         METRICS.inc("a2ui_run_errors_total")
@@ -295,8 +359,8 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
     all_payloads: list[dict[str, Any]] = []
     first_surface_at: float | None = None
     try:
-        async with entry.lock:
-            if created or replay_requested:
+        async with (entry.lock if entry is not None else contextlib.nullcontext()):
+            if entry is not None and (created or replay_requested):
                 replay, fresh_state = _replay_events(processor, entry, thread_id)
                 if replay:
                     yield _sse(CustomEvent(name="a2ui_reset", value={}))
@@ -304,7 +368,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                         yield event
                 if created and fresh_state is not None:
                     entry.state = fresh_state
-            if not entry.surfaces:
+            if entry is not None and not entry.surfaces:
                 # У клиента ещё ничего не нарисовано: без этой подсказки модель присылает
                 # обновление данных несуществующей поверхности, и уходит лишний повтор.
                 messages.append(
@@ -316,7 +380,15 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
             for index in range(attempts):
                 outcome: dict[str, Any] = {"a2ui": 0, "rejected": 0, "error": None, "text": "", "first_surface_at": None}
                 message_id = f"msg_{uuid.uuid4().hex[:12]}"
-                async for event in _attempt(processor, entry, thread_id, messages, message_id, outcome):
+                async for event in _attempt(
+                    processor,
+                    entry,
+                    thread_id,
+                    messages,
+                    message_id,
+                    outcome,
+                    parse_a2ui=entry is not None,
+                ):
                     yield event
                 last_text = outcome["text"]
                 all_payloads.extend(outcome.get("payloads") or [])

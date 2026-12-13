@@ -93,6 +93,10 @@ def _customs(events: list[dict]) -> list[str]:
     return [e.get("name", "") for e in events if e.get("type") == "CUSTOM"]
 
 
+def _activities(events: list[dict]) -> list[dict]:
+    return [e for e in events if e.get("type") == "ACTIVITY_SNAPSHOT"]
+
+
 def test_stream_order(tmp_path):
     with _servers("text_and_ui", str(tmp_path)) as base:
         result = subprocess.run(
@@ -107,12 +111,65 @@ def test_stream_order(tmp_path):
         assert "OK: порядок событий" in result.stdout
 
 
-def test_missing_capabilities_yields_run_error(tmp_path):
-    with _servers("text_and_ui", str(tmp_path)) as base:
+def test_missing_capabilities_answers_text(tmp_path):
+    # Без capabilities — обычный текстовый ответ, никаких RUN_ERROR.
+    with _servers("text_only", str(tmp_path)) as base:
         body = {"threadId": "t", "runId": "r", "messages": [{"id": "m", "role": "user", "content": "привет"}]}
         events = _events(base, body)
-        assert any(e.get("type") == "RUN_ERROR" for e in events)
-        assert any(e.get("code") == "no_capabilities" for e in events)
+        assert not any(e.get("type") == "RUN_ERROR" for e in events)
+        assert not _activities(events)
+        assert any(e.get("type") == "TEXT_MESSAGE_CONTENT" for e in events)
+        assert events[-1].get("type") == "RUN_FINISHED"
+
+
+def test_client_capabilities_v09_no_error(tmp_path):
+    # Только устаревший ключ с v0.9 — отвечаем текстом, но не отказываем.
+    with _servers("text_only", str(tmp_path)) as base:
+        body = {
+            "threadId": "t2",
+            "runId": "r2",
+            "messages": [{"id": "m", "role": "user", "content": "привет"}],
+            "forwardedProps": {
+                "a2uiClientCapabilities": {
+                    "v0.9": {"supportedCatalogIds": ["https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"]}
+                }
+            },
+        }
+        events = _events(base, body)
+        assert not any(e.get("type") == "RUN_ERROR" for e in events)
+        assert not _activities(events)
+
+
+def test_user_action_canonical_and_legacy(tmp_path):
+    # Т2 и Т5: действие доходит до модели в форме a2uiAction.userAction и в плоской.
+    action = {
+        "name": "order_submit",
+        "surfaceId": "order_form",
+        "sourceComponentId": "submit_btn",
+        "timestamp": "2026-12-13T14:00:00Z",
+        "context": {"client": "Ромашка"},
+    }
+    with _servers("echo_user", str(tmp_path)) as base:
+        for nested in (True, False):
+            body = {
+                "threadId": "t3",
+                "runId": "r3",
+                "messages": [],
+                "forwardedProps": {
+                    "a2uiRendererCapabilities": {
+                        "1.0": {"supportedCatalogIds": [  # наш каталог
+                            "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+                        ]}
+                    },
+                    "a2uiAction": {"userAction": action} if nested else action,
+                },
+            }
+            events = _events(base, body)
+            text = "".join(
+                e.get("delta", "") for e in events if e.get("type") == "TEXT_MESSAGE_CONTENT"
+            )
+            assert "order_submit" in text, (nested, text)
+            assert "Ромашка" in text, (nested, text)
 
 
 def test_retry_after_invalid_block(tmp_path):
@@ -120,7 +177,7 @@ def test_retry_after_invalid_block(tmp_path):
         events = _events(base, _body("thr_retry"))
         names = _customs(events)
         assert "retry" in names, names
-        assert "a2ui" in names, names  # повтор собрал интерфейс
+        assert _activities(events), names  # повтор собрал интерфейс
         # Ошибка клиенту не показывается, если автоповтор удался
         assert "a2ui_error" not in names, names
         assert events[-1].get("type") == "RUN_FINISHED"
@@ -138,9 +195,9 @@ def test_invalid_block_reported_when_retry_fails(tmp_path):
 def test_surface_restored_from_store(tmp_path):
     with _servers("text_and_ui", str(tmp_path)) as base:
         first = _events(base, _body("thr_persist"))
-        assert "a2ui" in _customs(first)
+        assert _activities(first)
     with _servers("text_and_ui", str(tmp_path)) as base2:
         second = _events(base2, _body("thr_persist"))
         names = _customs(second)
         assert "a2ui_reset" in names, names
-        assert "a2ui" in names, names
+        assert _activities(second), names

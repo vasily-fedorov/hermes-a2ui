@@ -89,38 +89,39 @@ def _shape_capabilities(raw: Any) -> dict[str, Any]:
     Голый вход v0.8/0.9: {"supportedCatalogIds": [...]} — оборачиваем в "1.0",
     потому что зарегистрированный каталог у нас v1.0.
     """
-    if not isinstance(raw, dict) or not raw:
-        raise BridgeError(
-            "forwardedProps.a2uiRendererCapabilities обязателен: без каталога "
-            "рендерера нельзя построить инструкцию.",
-            code="no_capabilities",
-        )
     if any(k in raw for k in ("supportedCatalogIds", "inlineCatalogs", "catalogs")):
         return {"1.0": raw}
     return raw
 
 
-def read_capabilities(forwarded_props: Any) -> dict[str, Any]:
+def read_capabilities(forwarded_props: Any) -> dict[str, Any] | None:
+    """Capabilities клиента или None, если A2UI в этом ходе не предложен.
+
+    Ключи принимаем оба: `a2uiRendererCapabilities` (канон v1.0) и устаревший
+    `a2uiClientCapabilities`. Запись `"1.0"` обязательна — без неё каталог
+    неизвестен. Отсутствие capabilities — не ошибка: по спецификации A2UI это
+    значит «рендерер не предлагает A2UI в этом ходе», и ответ должен быть
+    обычным текстом.
+    """
     if not isinstance(forwarded_props, dict):
-        raise BridgeError("forwardedProps должен быть объектом.", code="no_capabilities")
+        return None
     raw = forwarded_props.get("a2uiRendererCapabilities") or forwarded_props.get(
         "a2uiClientCapabilities"
     )
-    if raw is None:
-        raise BridgeError(
-            "В forwardedProps нет a2uiRendererCapabilities (v1.0) и "
-            "a2uiClientCapabilities (v0.9).",
-            code="no_capabilities",
-        )
+    if not isinstance(raw, dict) or not raw:
+        return None
     shaped = _shape_capabilities(raw)
+    if not isinstance(shaped.get("1.0"), dict) or not shaped["1.0"]:
+        log.info("capabilities без записи 1.0 — отвечаем текстом, без A2UI")
+        return None
     try:
-        caps = read_renderer_capabilities({"a2uiRendererCapabilities": shaped}, "1.0")
+        caps = read_renderer_capabilities(
+            {"a2uiRendererCapabilities": {"1.0": shaped["1.0"]}}, "1.0"
+        )
     except Exception as exc:  # A2uiCatalogError / A2uiValidationError
         raise BridgeError(f"Каталог рендерера не разобран: {exc}", code="bad_capabilities") from exc
     if not caps:
-        raise BridgeError(
-            "В capabilities нет записи для версии 1.0.", code="bad_capabilities"
-        )
+        return None
     return caps
 
 
@@ -198,14 +199,25 @@ def _content_to_text(content: Any) -> str:
 
 
 def action_to_text(forwarded_props: Any) -> str | None:
-    """Действие пользователя в виджете -> отдельная user-реплика для модели."""
+    """Действие пользователя в виджете -> отдельная user-реплика для модели.
+
+    Канон (референсная реализация `@ag-ui/a2ui-middleware`):
+    `a2uiAction.userAction = {name, surfaceId, sourceComponentId, timestamp, context}`.
+    Плоские поля прямо в `a2uiAction` — legacy этого сервера, поддерживаем.
+    """
     if not isinstance(forwarded_props, dict):
         return None
-    action = (
-        forwarded_props.get("a2uiAction")
-        or forwarded_props.get("userAction")
-        or forwarded_props.get("action")
-    )
+    raw_action = forwarded_props.get("a2uiAction")
+    action: Any = None
+    if isinstance(raw_action, dict) and raw_action:
+        nested = raw_action.get("userAction")
+        if isinstance(nested, dict) and nested:
+            action = nested
+        else:
+            action = raw_action
+            log.info("действие в legacy-форме a2uiAction без userAction")
+    if action is None:
+        action = forwarded_props.get("userAction") or forwarded_props.get("action")
     if not isinstance(action, dict) or not action:
         return None
     name = action.get("name") or action.get("actionName") or "action"
@@ -219,6 +231,51 @@ def action_to_text(forwarded_props: Any) -> str | None:
         f"компонент: {source or '-'}\n"
         f"payload: {payload if payload is not None else '-'}"
     )
+
+
+def group_operations(
+    payloads: list[dict[str, Any]],
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """A2UI-операции -> [(surfaceId, [операции...])] с сохранением порядка.
+
+    Одна activity на поверхность: так требует конвенция AG-UI-привязки
+    (`ACTIVITY_SNAPSHOT`, `activityType="a2ui-surface"`).
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for message in payloads:
+        surface_id = None
+        for key in ("createSurface", "updateComponents", "updateDataModel", "deleteSurface"):
+            body = message.get(key)
+            if isinstance(body, dict):
+                surface_id = body.get("surfaceId")
+                break
+        key = surface_id or "default"
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(message)
+    return [(key, groups[key]) for key in order]
+
+
+def build_plain_messages(agui_messages: list[Any], forwarded_props: Any) -> list[dict[str, str]]:
+    """Сообщения для ответа без A2UI: клиент не предложил каталог.
+
+    Никакой инструкции про интерфейс не даём — модель отвечает обычным текстом.
+    """
+    messages = [
+        {
+            "role": "system",
+            "content": "Ты полезный ассистент. Отвечай кратко, по делу, на русском языке.",
+        }
+    ]
+    messages.extend(history_to_messages(agui_messages))
+    action = action_to_text(forwarded_props)
+    if action:
+        messages.append({"role": "user", "content": action})
+    if not any(m["role"] == "user" for m in messages):
+        raise BridgeError("В RunAgentInput нет ни одного пользовательского сообщения.")
+    return messages
 
 
 def history_to_messages(agui_messages: list[Any], *, limit: int = 40) -> list[dict[str, str]]:

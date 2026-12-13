@@ -64,6 +64,14 @@ async def chat_completions(request: Request) -> Any:
         response_text = TEXT_HEAD + (BAD_BLOCK if _calls == 1 else _block()) + TEXT_TAIL
     elif mode == "approval":
         response_text = "Надо подтверждение."
+    elif mode == "echo_user":
+        # Режим для проверки, что адаптер донёс действие пользователя до модели.
+        users = [
+            m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content"), ensure_ascii=False)
+            for m in body.get("messages", [])
+            if m.get("role") == "user"
+        ]
+        response_text = "\n".join(users)
 
     async def stream() -> AsyncIterator[str]:
         if mode == "approval":

@@ -28,7 +28,14 @@ CATALOG_ID = os.environ.get(
 )
 
 
-def build_input(text: str, thread_id: str, run_id: str, action: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_input(
+    text: str,
+    thread_id: str,
+    run_id: str,
+    action: dict[str, Any] | None = None,
+    *,
+    action_nested: bool = True,
+) -> dict[str, Any]:
     forwarded: dict[str, Any] = {
         "a2uiRendererCapabilities": {
             "1.0": {
@@ -38,7 +45,8 @@ def build_input(text: str, thread_id: str, run_id: str, action: dict[str, Any] |
         }
     }
     if action:
-        forwarded["a2uiAction"] = action
+        # Канон — a2uiAction.userAction; плоская форма остаётся для проверки legacy.
+        forwarded["a2uiAction"] = {"userAction": action} if action_nested else action
     return {
         "threadId": thread_id,
         "runId": run_id,
@@ -76,6 +84,7 @@ def main() -> int:
     seen: list[str] = []
     text = ""
     a2ui_messages: list[dict[str, Any]] = []
+    activities: list[str] = []
     run_started = finished = False
     text_open = False
 
@@ -104,9 +113,21 @@ def main() -> int:
                     text += event.get("delta", "")
                 elif kind == "TEXT_MESSAGE_END":
                     text_open = False
+                elif kind == "ACTIVITY_SNAPSHOT":
+                    if event.get("activityType") != "a2ui-surface":
+                        errors.append(f"activityType={event.get('activityType')}, ожидалось a2ui-surface")
+                    message_id = event.get("messageId") or ""
+                    if not message_id.startswith("a2ui-surface-"):
+                        errors.append(f"messageId={message_id!r}, ожидалось a2ui-surface-<surfaceId>")
+                    operations = (event.get("content") or {}).get("a2ui_operations")
+                    if not isinstance(operations, list) or not operations:
+                        errors.append("content.a2ui_operations не непустой массив")
+                    else:
+                        activities.append(message_id)
+                        a2ui_messages.extend(operations)
                 elif kind == "CUSTOM":
                     if event.get("name") == "a2ui":
-                        a2ui_messages.append(event.get("value") or {})
+                        errors.append("CUSTOM(name=a2ui) вместо ACTIVITY_SNAPSHOT")
                     elif event.get("name") == "a2ui_error":
                         errors.append(f"A2UI блок отклонён: {event.get('value')}")
                 elif kind == "RUN_ERROR":
@@ -122,6 +143,7 @@ def main() -> int:
         errors.append("нет RUN_FINISHED")
 
     print(f"событий: {len(seen)}; текст: {text.strip()[:200]!r}")
+    print(f"activities: {activities}")
     print(f"A2UI-сообщений: {len(a2ui_messages)}; типы: {[list(m.keys() - {'version'}) for m in a2ui_messages]}")
     if a2ui_messages:
         first = a2ui_messages[0]

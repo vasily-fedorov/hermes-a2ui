@@ -2,8 +2,9 @@
 
 Сервер не знает, кто его клиент: любой HTTP-клиент, который умеет POST + читать SSE,
 получает тот же протокол. Контракт — AG-UI (`RunAgentInput` на вход, события на выход)
-плюс A2UI v1.0 в `CUSTOM`-событиях. Рендерер может быть любой: React, Lit, Angular,
-Flutter или своя отрисовка — ему нужны только сообщения A2UI.
+плюс A2UI v1.0 в событии `ACTIVITY_SNAPSHOT` (`activityType: "a2ui-surface"`).
+Рендерер может быть любой: React, Lit, Angular, Flutter или своя отрисовка —
+ему нужны только операции A2UI из `content.a2ui_operations`.
 
 ## 1. Транспорт
 
@@ -54,7 +55,7 @@ Accept: text/event-stream
 |---|---|
 | `RUN_STARTED` | создать сообщение ассистента, запомнить `threadId`/`runId` |
 | `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT{delta}` / `TEXT_MESSAGE_END` | копить и показывать текст |
-| `CUSTOM{name:"a2ui", value:{version, createSurface\|updateComponents\|updateDataModel\|deleteSurface}}` | отдать в обработчик сообщений A2UI |
+| `ACTIVITY_SNAPSHOT{messageId, activityType:"a2ui-surface", content:{a2ui_operations:[…]}, replace:true}` | применить операции A2UI по порядку; `replace: true` — новое содержимое этой activity заменяет прежнее |
 | `CUSTOM{name:"a2ui_reset"}` | почистить все поверхности перед восстановлением |
 | `CUSTOM{name:"a2ui_error", value:{message}}` | показать, что блок не прошёл схему |
 | `CUSTOM{name:"retry"}` | сервер переспрашивает модель, показать «пересобираю» |
@@ -62,19 +63,34 @@ Accept: text/event-stream
 | `CUSTOM{name:"status", value:{...}}` | служебный статус Hermes |
 | `TOOL_CALL_START/ARGS/END` | обычные вызовы инструментов |
 | `RUN_FINISHED` | закрыть сообщение |
-| `RUN_ERROR{code,message}` | показать ошибку (`no_capabilities`, `approval_required`, `hermes_401`, …) |
+| `RUN_ERROR{code,message}` | показать ошибку (`approval_required`, `hermes_401`, …) |
+
+`messageId` activity стабилен для поверхности (`a2ui-surface-<surfaceId>`), поэтому
+обновления одной поверхности приходят под одним и тем же `messageId`.
+
+Отсутствие capabilities — не ошибка: сервер ответит обычным текстом без A2UI.
 
 ## 3. Действие пользователя (клик в виджете)
 
-Виджет возвращает действие вида `{name, surfaceId, sourceComponentId, payload}`.
-Клиент отправляет **новый** `POST /awp` с тем же `threadId` и:
+Виджет возвращает действие. Каноническая форма (как в `@ag-ui/a2ui-middleware`):
 
 ```json
 "forwardedProps": {
   "a2uiRendererCapabilities": { "1.0": { "supportedCatalogIds": ["..."] } },
-  "a2uiAction": {"name": "open_field", "surfaceId": "main", "sourceComponentId": "btn_1", "payload": {"fieldId": "..."}}
+  "a2uiAction": {
+    "userAction": {
+      "name": "open_field",
+      "surfaceId": "main",
+      "sourceComponentId": "btn_1",
+      "timestamp": "2026-12-13T14:00:00Z",
+      "context": {"fieldId": "..."}
+    }
+  }
 }
 ```
+
+Плоская форма (`"a2uiAction": {"name": ..., "surfaceId": ...}`) тоже работает —
+это legacy, сервер пишет в лог предупреждение. `timestamp` необязателен.
 
 `messages` можно оставить прежними — сервер добавит действие отдельной репликой.
 
@@ -115,7 +131,8 @@ async function run(threadId: string, text: string, action?: unknown) {
       if (!line) continue;
       const event = JSON.parse(line.slice(5));
       if (event.type === 'TEXT_MESSAGE_CONTENT') appendText(event.delta);
-      else if (event.type === 'CUSTOM' && event.name === 'a2ui') a2ui.processMessages([event.value]);
+      else if (event.type === 'ACTIVITY_SNAPSHOT' && event.activityType === 'a2ui-surface')
+        a2ui.processMessages(event.content.a2ui_operations);
       else if (event.type === 'RUN_ERROR') showError(event.code, event.message);
     }
   }
@@ -154,7 +171,7 @@ with httpx.stream("POST", "http://127.0.0.1:8090/awp", json=body,
    сообщение; `A2UI_THREAD_KEY=client` — если нужна сессия на каждый `threadId`.
    Чтобы вернуть поверхности после перезагрузки страницы, клиент шлёт
    `forwardedProps.a2uiReplay: true` — сервер ответит `a2ui_reset` и заново отдаст
-   сохранённые сообщения `a2ui`.
+   сохранённые поверхности в `ACTIVITY_SNAPSHOT`.
 4. **Токен один на сервер.** Отдельные токены под клиентов пока не заведены.
 5. **Таймауты.** Тишина до 8 секунд закрывается `: ping`; долгие инструменты дают
    `tool_progress`, а не разрыв.
