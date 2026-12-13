@@ -54,6 +54,50 @@ pip wheel . --no-deps -w dist && python3 -m venv /tmp/v && /tmp/v/bin/pip instal
 /tmp/v/bin/hermes-a2ui check --url http://127.0.0.1:8090/awp --token <токен>
 ```
 
+## Несколько агентов за одним адаптером
+
+Один процесс обслуживает N Hermes-агентов. Токен клиента однозначно определяет
+агента: чужой токен получает 401, а чужой путь `/a/<id>/…` — 403.
+
+```yaml
+# agents.yaml
+agents:
+  - id: alisa
+    url: http://hermes-alisa:8642
+    env_file: /config/alisa.env     # файл с API_SERVER_KEY=<ключ>
+    token: <токен клиентов Алисы>
+  - id: coder
+    url: http://hermes-coder:8642
+    api_key: <ключ API_SERVER_KEY>
+    token: <токен клиентов кодера>
+    model: hermes-default           # опционально
+```
+
+```bash
+hermes-a2ui serve --agents-file agents.yaml --port 8090
+curl -H 'Authorization: Bearer <токен>' -X POST http://127.0.0.1:8090/awp -d @body.json
+curl -H 'Authorization: Bearer <токен>' -X POST http://127.0.0.1:8090/a/coder/awp -d @body.json
+curl http://127.0.0.1:8090/agents      # id/url/наличие авторизации, без ключей и токенов
+```
+
+Что разделено: реестр поверхностей и хранилище (`state/<agent>/…`), сессии Hermes,
+метрики (`a2ui_runs_total{agent="…"}`). Что общее: каталог компонентов и клиент.
+
+Без `--agents-file` режим прежний: один агент `default` из переменных окружения.
+
+### Контейнер
+
+```bash
+cp agents.example.yaml agents.yaml && mkdir -p secrets   # ключи — в secrets/, не в git
+docker compose up -d --build
+docker compose logs -f a2ui
+```
+
+`Dockerfile` двухступенчатый: `node:22-alpine` собирает клиент, `python:3.12-slim`
+ставит пакет (собранный `web/dist` копируется внутрь), процесс работает от uid 10001,
+есть `HEALTHCHECK` на `/health`. `docker-compose.yml` публикует порт только на
+`127.0.0.1` и держит состояние в томе `a2ui-state`.
+
 ## Запуск из исходников
 
 ```bash

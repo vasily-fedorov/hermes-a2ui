@@ -1,0 +1,14 @@
+# Один адаптер на несколько Hermes-агентов.
+# Токен клиента однозначно определяет агента: чужой токен не пройдёт.
+agents:
+  - id: alisa
+    url: http://hermes-alisa:8642
+    env_file: /config/alisa.env      # файл с API_SERVER_KEY=<ключ>
+    token: <токен для клиентов Алисы>
+    state_dir: /data/state/alisa
+
+  - id: coder
+    url: http://hermes-coder:8642
+    api_key: <ключ API_SERVER_KEY кодер-агента>
+    token: <токен для клиентов кодера>
+    model: hermes-default

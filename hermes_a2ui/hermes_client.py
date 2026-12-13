@@ -38,9 +38,9 @@ class HermesError(Exception):
         self.body = body
 
 
-def _headers(session_id: str | None = None) -> dict[str, str]:
+def _headers(session_id: str | None = None, api_key: str | None = None) -> dict[str, str]:
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-    key = _api_key()
+    key = api_key if api_key is not None else _api_key()
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if session_id:
@@ -55,18 +55,23 @@ async def stream_chat(
     *,
     model: str | None = None,
     session_id: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     """Отдаёт (event, payload): event = "" для обычного чанка chat.completions.
+
+    `base_url`/`api_key` — для мультиагентного режима: у каждого агента свой
+    адрес и свой ключ. Без них берётся глобальная настройка из окружения.
 
     Hermes кроме чанков шлёт именованные события (hermes.tool.progress,
     hermes.status) — без их разбора клиент видит мёртвый экран, пока агент
     работает инструментом.
     """
-    url = DEFAULT_URL.rstrip("/") + "/v1/chat/completions"
+    url = (base_url or DEFAULT_URL).rstrip("/") + "/v1/chat/completions"
     payload: dict[str, Any] = {"messages": messages, "stream": True}
     if model:
         payload["model"] = model
-    headers = _headers(session_id)
+    headers = _headers(session_id, api_key)
 
     timeout = httpx.Timeout(None, connect=15.0, read=None)
     async with httpx.AsyncClient(timeout=timeout) as client:

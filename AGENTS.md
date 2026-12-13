@@ -7,7 +7,7 @@
 1. Пуш и MR — только по команде владельца. По умолчанию коммит локальный.
 2. Своих парсеров A2UI не писать: промпт, разбор и валидация — из `a2ui-agent-sdk`.
    Если SDK чего-то не умеет, это отдельный вопрос, а не повод копировать схему.
-3. Каталог компонентов — данные, не код: `catalogs/basic_v1.json` рядом,
+3. Каталог компонентов — данные, не код: `hermes_a2ui/catalogs/basic_v1.json` рядом,
    правится заменой файла (`A2UI_CATALOG_PATH`).
 4. Находки по запуску и тестам фиксировать в `README.md` (раздел «Найдено при сборке»)
    и здесь, если это правило, а не факт.
@@ -17,7 +17,7 @@
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-.venv/bin/python main.py                        # :8090
+.venv/bin/python -m uvicorn hermes_a2ui.server:app --port 8090
 .venv/bin/python -m pytest -q                   # юнит + e2e на моке
 ```
 
@@ -48,3 +48,15 @@ cp .env.example .env
 2. `A2UI_STATE_DIR` — последние 5 ответов на поток; после рестарта состояние восстанавливается
    через тот же парсер, клиенту уходит `a2ui_reset` и сообщения `a2ui` заново.
 3. `GET /metrics` — Prometheus: запуски, ошибки, отклонённые блоки, ретраи, время до первой surface.
+
+## Несколько агентов и контейнер
+
+`agents.yaml` (пример — `agents.example.yaml`) описывает N агентов: `id`, `url`,
+`api_key` или `env_file`, `token`. Токен клиента определяет агента; чужой токен — 401,
+чужой путь `/a/<id>/…` — 403. Реестр поверхностей и хранилище раздельные
+(`state/<agent>/`), метрики — `a2ui_runs_total{agent="…"}`.
+
+Контейнер: `docker compose up -d --build` (образ `hermes-a2ui:0.4`, uid 10001,
+HEALTHCHECK на `/health`). Порт в compose опубликован только на 127.0.0.1.
+
+Проверка: `.venv/bin/python -m hermes_a2ui.cli check --url http://127.0.0.1:8090/awp --token …`

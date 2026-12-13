@@ -1,0 +1,23 @@
+services:
+  a2ui:
+    build: .
+    image: hermes-a2ui:0.4
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      A2UI_AGENTS_FILE: /config/agents.yaml
+      A2UI_STATE_DIR: /data/state
+      LOG_LEVEL: info
+    volumes:
+      - ./agents.yaml:/config/agents.yaml:ro
+      - ./secrets:/config/secrets:ro
+      - a2ui-state:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  a2ui-state:

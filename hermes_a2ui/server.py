@@ -23,8 +23,10 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -63,6 +65,7 @@ from .bridge import (
 )
 from .hermes_client import HermesError, delta_of, stream_chat
 from .store import ThreadStore
+from .agents import AgentConfig, agent_for_token, load_agents
 from . import metrics as METRICS
 
 logging.basicConfig(
@@ -93,15 +96,56 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"],
 )
-REGISTRY = ThreadRegistry()
-STORE = ThreadStore()
 ENCODER = EventEncoder()
+
+# --- мультиагентный режим -------------------------------------------------------
+# Список агентов: файл A2UI_AGENTS_FILE (YAML/JSON) или один агент из окружения.
+# Токен клиента однозначно определяет агента; у каждого свой реестр поверхностей
+# и своё хранилище, поэтому потоки разных агентов не пересекаются.
+
+
+@dataclass
+class AgentRuntime:
+    config: AgentConfig
+    registry: ThreadRegistry
+    store: ThreadStore
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+AGENTS: dict[str, AgentConfig] = load_agents(os.environ.get("A2UI_AGENTS_FILE") or None)
+_BASE_STATE_DIR = Path(os.environ.get("A2UI_STATE_DIR", str(Path(__file__).parent / "state" / "threads")))
+_RUNTIMES: dict[str, AgentRuntime] = {}
+_RUNTIMES_LOCK = threading.Lock()
+
+
+def runtime_for(agent: AgentConfig) -> AgentRuntime:
+    """Реестр и хранилище конкретного агента (создаётся при первом обращении)."""
+    with _RUNTIMES_LOCK:
+        runtime = _RUNTIMES.get(agent.id)
+        if runtime is None:
+            store = ThreadStore(_BASE_STATE_DIR / agent.safe_id)
+            runtime = AgentRuntime(
+                config=agent,
+                registry=ThreadRegistry(),
+                store=store,
+            )
+            _RUNTIMES[agent.id] = runtime
+            log.info("агент %s: %s, состояние %s", agent.id, agent.url, store.dir)
+        return runtime
+
+
+def _extract_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.split()
+    return parts[-1] if parts else None
 
 
 def _check_token(authorization: str | None) -> None:
+    # Оставлено для совместимости: одиночный режим и старые тесты.
     if not A2UI_TOKEN:
         return
-    if not authorization or authorization.split()[-1] != A2UI_TOKEN:
+    if _extract_token(authorization) != A2UI_TOKEN:
         raise HTTPException(status_code=401, detail="invalid token")
 
 
@@ -173,6 +217,9 @@ async def _attempt(
     emit_a2ui: bool = True,
     buffer_text: bool = False,
     already_sent: str = "",
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
 ) -> AsyncIterator[str]:
     """Одна попытка: поток Hermes -> события AG-UI; итог складывает в outcome.
 
@@ -251,7 +298,13 @@ async def _attempt(
             if USE_HERMES_SESSION:
                 safe = "".join(ch if ch.isalnum() or ch in "_.:-" else "_" for ch in thread_id)[:80]
                 session = f"{SESSION_PREFIX}{safe}"
-            async for event_name, payload in stream_chat(messages, model=A2UI_MODEL, session_id=session):
+            async for event_name, payload in stream_chat(
+                messages,
+                model=model,
+                session_id=session,
+                base_url=base_url,
+                api_key=api_key,
+            ):
                 await queue.put((event_name, payload))
         except Exception as exc:  # noqa: BLE001 — ошибку отдаём в основной цикл
             await queue.put(("__error__", exc))
@@ -347,14 +400,14 @@ async def _attempt(
             yield _sse(ToolCallEndEvent(tool_call_id=call["id"]))
 
 
-def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str], Any]:
+def _replay_events(processor: Any, entry: Any, thread_id: str, store: ThreadStore) -> tuple[list[str], Any]:
     """Восстанавливает поверхности из хранилища.
 
     Сохранены уже нормализованные сообщения (createSurface вместо updateComponents),
     поэтому их можно прогнать через парсер как обычный блок и получить готовое
     состояние. Клиенту отдаём их же — он построит те же поверхности.
     """
-    payloads = STORE.load_payloads(thread_id)
+    payloads = store.load_payloads(thread_id)
     if not payloads:
         return [], None
     fresh = processor.create_state()
@@ -390,20 +443,28 @@ def _replay_events(processor: Any, entry: Any, thread_id: str) -> tuple[list[str
     return events, fresh
 
 
-async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[str]:
+async def _run(
+    raw: dict[str, Any],
+    token: str | None = None,
+    agent: AgentConfig | None = None,
+) -> AsyncIterator[str]:
     """Один run: входной RunAgentInput -> поток SSE-строк."""
     started = time.monotonic()
+    if agent is None:
+        agent = AGENTS.get("default") or next(iter(AGENTS.values()))
+    runtime = runtime_for(agent)
+    labels = {"agent": agent.id}
     try:
         run_input = RunAgentInput.model_validate(raw)
     except ValidationError as exc:
-        log.warning("битый RunAgentInput: %s", exc.errors()[:2])
+        log.warning("агент %s: битый RunAgentInput: %s", agent.id, exc.errors()[:2])
         yield _sse(RunErrorEvent(message=f"RunAgentInput не прошёл валидацию: {exc.errors()[:2]}", code="invalid_request"))
         return
 
     run_id = run_input.run_id
     thread_id = resolve_thread(run_input.thread_id, token)
     yield _sse(RunStartedEvent(thread_id=thread_id, run_id=run_id))
-    METRICS.inc("a2ui_runs_total")
+    METRICS.inc("a2ui_runs_total", labels=labels)
 
     forwarded = raw.get("forwardedProps")
     replay_requested = bool(isinstance(forwarded, dict) and forwarded.get("a2uiReplay"))
@@ -419,7 +480,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
             processor = None
             entry = None
         else:
-            processor, entry, created = REGISTRY.processor(thread_id, capabilities)
+            processor, entry, created = runtime.registry.processor(thread_id, capabilities)
             messages = build_hermes_messages(processor, run_input.messages, forwarded)
     except BridgeError as exc:
         log.warning("thread %s: %s", thread_id, exc)
@@ -441,7 +502,7 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
     try:
         async with (entry.lock if entry is not None else contextlib.nullcontext()):
             if entry is not None and (created or replay_requested):
-                replay, fresh_state = _replay_events(processor, entry, thread_id)
+                replay, fresh_state = _replay_events(processor, entry, thread_id, runtime.store)
                 for event in replay:
                     yield event
                 if created and fresh_state is not None:
@@ -477,6 +538,9 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
                     emit_a2ui=entry is not None,
                     buffer_text=index > 0,
                     already_sent=sent_text,
+                    base_url=agent.url,
+                    api_key=agent.resolved_key(),
+                    model=agent.model or A2UI_MODEL,
                 ):
                     yield event
                 if index == 0:
@@ -581,16 +645,24 @@ async def _run(raw: dict[str, Any], token: str | None = None) -> AsyncIterator[s
         return
 
     if last_text or all_payloads:
-        STORE.save(thread_id, all_payloads, last_text)
+        runtime.store.save(thread_id, all_payloads, last_text)
     if first_surface_at is not None:
         METRICS.observe("a2ui_first_surface_seconds", first_surface_at - started)
     METRICS.observe("a2ui_run_seconds", time.monotonic() - started)
     yield _sse(RunFinishedEvent(thread_id=thread_id, run_id=run_id))
 
 
-async def _endpoint(request: Request, authorization: str | None) -> StreamingResponse:
-    _check_token(authorization)
-    token = authorization.split()[-1] if authorization else None
+async def _endpoint(
+    request: Request,
+    authorization: str | None,
+    agent_id: str | None = None,
+) -> StreamingResponse:
+    token = _extract_token(authorization)
+    agent = agent_for_token(AGENTS, token)
+    if agent is None:
+        raise HTTPException(status_code=401, detail="invalid token")
+    if agent_id and agent.id != agent_id:
+        raise HTTPException(status_code=403, detail="токен не принадлежит этому агенту")
     try:
         body = await request.json()
     except json.JSONDecodeError as exc:
@@ -598,12 +670,13 @@ async def _endpoint(request: Request, authorization: str | None) -> StreamingRes
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="тело должно быть объектом RunAgentInput")
     return StreamingResponse(
-        _run(body, token),
+        _run(body, token, agent),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            "X-A2UI-Agent": agent.id,
         },
     )
 
@@ -618,6 +691,31 @@ async def ag_ui(request: Request, authorization: str | None = Header(default=Non
     return await _endpoint(request, authorization)
 
 
+@app.post("/a/{agent_id}/awp")
+async def awp_agent(
+    agent_id: str, request: Request, authorization: str | None = Header(default=None)
+) -> StreamingResponse:
+    return await _endpoint(request, authorization, agent_id)
+
+
+@app.post("/a/{agent_id}/ag-ui")
+async def ag_ui_agent(
+    agent_id: str, request: Request, authorization: str | None = Header(default=None)
+) -> StreamingResponse:
+    return await _endpoint(request, authorization, agent_id)
+
+
+@app.get("/agents")
+async def agents_list() -> dict[str, Any]:
+    # Без токенов и ключей: только идентификаторы и адреса.
+    return {
+        "agents": [
+            {"id": agent.id, "url": agent.url, "auth": bool(agent.token), "model": agent.model or None}
+            for agent in AGENTS.values()
+        ]
+    }
+
+
 @app.get("/health")
 async def health() -> dict[str, Any]:
     from .bridge import CATALOG_ID, FORMAT
@@ -627,10 +725,11 @@ async def health() -> dict[str, Any]:
         "catalog_id": CATALOG_ID,
         "format": FORMAT,
         "model": A2UI_MODEL or "hermes-default",
-        "auth": bool(A2UI_TOKEN),
+        "auth": any(agent.token for agent in AGENTS.values()),
         "retry": RETRY_ON_INVALID,
         "thread_key": THREAD_KEY_MODE,
         "hermes_session": USE_HERMES_SESSION,
+        "agents": [agent.id for agent in AGENTS.values()],
     }
 
 

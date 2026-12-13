@@ -23,6 +23,7 @@ def _serve(args: argparse.Namespace) -> int:
         "HERMES_ENV_FILE": args.hermes_env_file,
         "HERMES_API_KEY": args.hermes_api_key,
         "A2UI_TOKEN": args.token,
+        "A2UI_AGENTS_FILE": args.agents_file,
         "A2UI_WEB_DIR": args.web_dir,
         "A2UI_STATE_DIR": args.state_dir,
         "A2UI_CATALOG_PATH": args.catalog_path,
@@ -153,6 +154,11 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default=os.environ.get("A2UI_HOST", "127.0.0.1"))
     serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8090")))
     serve.add_argument("--token", default=os.environ.get("A2UI_TOKEN", ""), help="Bearer-токен на входе; пусто — без авторизации")
+    serve.add_argument(
+        "--agents-file",
+        default=os.environ.get("A2UI_AGENTS_FILE", ""),
+        help="YAML/JSON с несколькими агентами (id, url, api_key|env_file, token)",
+    )
     serve.add_argument("--hermes-url", default=os.environ.get("HERMES_API_URL", "http://127.0.0.1:8642"))
     serve.add_argument("--hermes-api-key", default=os.environ.get("HERMES_API_KEY", ""))
     serve.add_argument("--hermes-env-file", default=os.environ.get("HERMES_ENV_FILE", ""), help="файл .env с API_SERVER_KEY")

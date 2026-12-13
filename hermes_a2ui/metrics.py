@@ -21,14 +21,23 @@ HELP = {
 }
 
 
-def inc(name: str, value: float = 1.0) -> None:
-    with _lock:
-        _counters[name] = _counters.get(name, 0.0) + value
+def _key(name: str, labels: dict[str, str] | None) -> str:
+    if not labels:
+        return name
+    body = ",".join(f'{k}="{v}"' for k, v in sorted(labels.items()))
+    return f"{name}{{{body}}}"
 
 
-def observe(name: str, value: float) -> None:
+def inc(name: str, value: float = 1.0, labels: dict[str, str] | None = None) -> None:
+    key = _key(name, labels)
     with _lock:
-        item = _histograms.setdefault(name, {"count": 0.0, "sum": 0.0})
+        _counters[key] = _counters.get(key, 0.0) + value
+
+
+def observe(name: str, value: float, labels: dict[str, str] | None = None) -> None:
+    key = _key(name, labels)
+    with _lock:
+        item = _histograms.setdefault(key, {"count": 0.0, "sum": 0.0})
         item["count"] += 1
         item["sum"] += value
 
@@ -37,12 +46,14 @@ def render() -> str:
     lines: list[str] = []
     with _lock:
         for name, value in sorted(_counters.items()):
-            if name in HELP:
-                lines.append(f"# HELP {name} {HELP[name]}")
-                lines.append(f"# TYPE {name} counter")
+            base = name.split("{", 1)[0]
+            if base in HELP:
+                lines.append(f"# HELP {base} {HELP[base]}")
+                lines.append(f"# TYPE {base} counter")
             lines.append(f"{name} {value:g}")
         for name, item in sorted(_histograms.items()):
-            lines.append(f"# TYPE {name} summary")
+            base = name.split("{", 1)[0]
+            lines.append(f"# TYPE {base} summary")
             lines.append(f"{name}_count {item['count']:g}")
             lines.append(f"{name}_sum {item['sum']:.3f}")
     return "\n".join(lines) + "\n"
