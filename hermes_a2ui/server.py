@@ -51,6 +51,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from a2ui.agent import A2uiPart, ErrorPart, TextPart
+from a2ui.utils import RendererState
 
 from .bridge import (
     CATALOG_ID,
@@ -59,9 +60,10 @@ from .bridge import (
     ThreadRegistry,
     build_hermes_messages,
     build_plain_messages,
+    canonicalize_surface_ops,
     group_operations,
-    normalize_messages,
     read_capabilities,
+    restore_surface_ops,
 )
 from .hermes_client import HermesError, delta_of, stream_chat
 from .store import ThreadStore
@@ -178,25 +180,28 @@ def common_prefix_length(left: str, right: str) -> int:
     return index
 
 
+def surface_activity_event(surface_id: str, operations: list[dict[str, Any]]) -> str:
+    """A2UI-операции одной поверхности -> одно ACTIVITY_SNAPSHOT-событие."""
+    return _sse(
+        ActivitySnapshotEvent(
+            message_id=f"a2ui-surface-{surface_id}",
+            activity_type="a2ui-surface",
+            content={"a2ui_operations": operations},
+            replace=True,
+        )
+    )
+
+
 def snapshot_events(payloads: list[dict[str, Any]]) -> list[str]:
     """A2UI-операции -> ACTIVITY_SNAPSHOT, по одной на поверхность.
 
     `messageId` стабилен для поверхности, `replace: true` — каждое событие
     заменяет предыдущее содержимое этой activity целиком.
     """
-    events: list[str] = []
-    for surface_id, operations in group_operations(payloads):
-        events.append(
-            _sse(
-                ActivitySnapshotEvent(
-                    message_id=f"a2ui-surface-{surface_id}",
-                    activity_type="a2ui-surface",
-                    content={"a2ui_operations": operations},
-                    replace=True,
-                )
-            )
-        )
-    return events
+    return [
+        surface_activity_event(surface_id, operations)
+        for surface_id, operations in group_operations(payloads)
+    ]
 
 
 def resolve_thread(thread_id: str, token: str | None) -> str:
@@ -232,8 +237,11 @@ async def _attempt(
     tools: dict[int, dict[str, str]] = {}
     pending: list[str] = []
     emitted_chars = 0
-    state = entry.state if entry is not None else None
-    surface_ids: set[str] = entry.surfaces if entry is not None else set()
+    state = (
+        RendererState(processor.active_catalogs, assume_unknown_surfaces=True)
+        if entry is not None
+        else None
+    )
     text_filter = A2uiBlockFilter() if entry is None else None
 
     def close_text() -> list[str]:
@@ -268,12 +276,10 @@ async def _attempt(
                 return close_text()
             events = close_text()
             payloads = [message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui]
-            outgoing = normalize_messages(payloads, surface_ids)
-            events.extend(snapshot_events(outgoing))
-            outcome["a2ui"] += len(outgoing)
-            if outgoing and outcome.get("first_surface_at") is None:
+            outcome["a2ui"] += len(payloads)
+            if payloads and outcome.get("first_surface_at") is None:
                 outcome["first_surface_at"] = time.monotonic()
-            outcome.setdefault("payloads", []).extend(outgoing)
+            outcome.setdefault("payloads", []).extend(payloads)
             return events
         if isinstance(part, ErrorPart):
             # Битый блок модели: в лог и в метрики. Клиенту показываем только если
@@ -286,7 +292,11 @@ async def _attempt(
         return []
 
     stream = (
-        processor.open_stream(wrapped=True, state=state, after_rejected_block="continue")
+        processor.open_stream(
+            wrapped=True,
+            state=state,
+            after_rejected_block="continue",
+        )
         if entry is not None
         else None
     )
@@ -400,47 +410,48 @@ async def _attempt(
             yield _sse(ToolCallEndEvent(tool_call_id=call["id"]))
 
 
-def _replay_events(processor: Any, entry: Any, thread_id: str, store: ThreadStore) -> tuple[list[str], Any]:
-    """Восстанавливает поверхности из хранилища.
+def _parse_surface_ops(processor: Any, surface_ops: dict[str, list[dict[str, Any]]]) -> Any:
+    """Применяет канонические операции к свежему RendererState через SDK."""
+    fresh = processor.create_state()
+    flat_ops = [
+        operation
+        for surface_id in surface_ops
+        for operation in surface_ops[surface_id]
+    ]
+    if not flat_ops:
+        return fresh
+    block = "<a2ui-json>\n" + json.dumps(flat_ops, ensure_ascii=False) + "\n</a2ui-json>"
+    try:
+        processor.parse_response(block, True, state=fresh)
+    except Exception as exc:  # noqa: BLE001 — сохранённое могло устареть
+        log.info("сохранённые A2UI-операции пропущены: %s", exc)
+        return processor.create_state()
+    return fresh
 
-    Сохранены уже нормализованные сообщения (createSurface вместо updateComponents),
-    поэтому их можно прогнать через парсер как обычный блок и получить готовое
-    состояние. Клиенту отдаём их же — он построит те же поверхности.
+
+def _replay_events(
+    processor: Any,
+    entry: Any,
+    thread_id: str,
+    store: ThreadStore,
+) -> tuple[dict[str, list[dict[str, Any]]], Any]:
+    """Восстанавливает канонические поверхности из хранилища.
+
+    Возвращает `(restored_surfaces, fresh_state)`. Канонические операции
+    применяются к свежему состоянию через SDK-парсер, чтобы модель видела те же
+    поверхности; клиенту они уходят в единой activity уже в конце run.
     """
     payloads = store.load_payloads(thread_id)
-    if not payloads:
-        return [], None
-    fresh = processor.create_state()
-    # Сохранённое могло быть написано при уже существующей поверхности: приводим к
-    # самодостаточному виду (createSurface) до разбора, иначе парсер отвергнет update.
-    known: set[str] = set()
-    payloads = normalize_messages(payloads, known)
-    block = "<a2ui-json>\n" + json.dumps(payloads, ensure_ascii=False) + "\n</a2ui-json>"
-    events: list[str] = []
-    parsed: list[dict[str, Any]] = []
-    try:
-        parts = processor.parse_response(block, True, state=fresh)
-    except Exception as exc:  # noqa: BLE001 — сохранённое могло устареть
-        log.info("thread %s: сохранённые сообщения пропущены: %s", thread_id, exc)
-        return [], None
-    for part in parts:
-        if isinstance(part, A2uiPart):
-            parsed.extend(
-                message.model_dump(by_alias=True, exclude_none=True) for message in part.a2ui
-            )
-    # Повторный показ начинается с deleteSurface для тех же поверхностей:
-    # клиенту не нужно отдельного сигнала «очисти всё» — операция в activity.
-    resets = [
-        {"version": "1.0", "deleteSurface": {"surfaceId": surface_id}}
-        for surface_id in sorted(entry.surfaces)
-    ]
-    events = snapshot_events(resets + parsed)
-    if not events:
-        return [], None
-    entry.surfaces = known
+    restored = restore_surface_ops(payloads)
+    if not restored:
+        if entry is not None and entry.surface_ops:
+            restored = {sid: list(ops) for sid, ops in entry.surface_ops.items()}
+        if not restored:
+            return {}, None
+    fresh = _parse_surface_ops(processor, restored)
     METRICS.inc("a2ui_replay_total")
-    log.info("thread %s: восстановлено A2UI-сообщений: %s", thread_id, len(events))
-    return events, fresh
+    log.info("thread %s: восстановлено поверхностей: %s", thread_id, len(restored))
+    return restored, fresh
 
 
 async def _run(
@@ -499,14 +510,56 @@ async def _run(
     last_text = ""
     all_payloads: list[dict[str, Any]] = []
     first_surface_at: float | None = None
+    replay_ops: dict[str, list[dict[str, Any]]] = {}
+    run_ops: dict[str, list[dict[str, Any]]] = {}
+    replay_pending = False
+    activities_emitted = False
+
+    def collect_activity_events() -> list[str]:
+        nonlocal replay_pending, activities_emitted
+        if activities_emitted:
+            return []
+        activities_emitted = True
+        if entry is None:
+            return []
+        affected: list[str] = []
+        if replay_pending:
+            affected.extend(replay_ops.keys())
+        for surface_id in run_ops:
+            if surface_id not in affected:
+                affected.append(surface_id)
+        events: list[str] = []
+        for surface_id in affected:
+            existing = entry.surface_ops.get(surface_id)
+            new_ops = run_ops.get(surface_id, [])
+            if not existing and not new_ops:
+                continue
+            activity_ops, updated = canonicalize_surface_ops(surface_id, new_ops, existing)
+            if updated is None:
+                entry.surface_ops.pop(surface_id, None)
+            else:
+                entry.surface_ops[surface_id] = updated
+            if activity_ops:
+                events.append(surface_activity_event(surface_id, activity_ops))
+        entry.surfaces = set(entry.surface_ops)
+        replay_pending = False
+        return events
+
+    def stored_payloads() -> list[dict[str, Any]]:
+        if entry is not None:
+            return [operation for ops in entry.surface_ops.values() for operation in ops]
+        return all_payloads
+
     try:
         async with (entry.lock if entry is not None else contextlib.nullcontext()):
             if entry is not None and (created or replay_requested):
-                replay, fresh_state = _replay_events(processor, entry, thread_id, runtime.store)
-                for event in replay:
-                    yield event
-                if created and fresh_state is not None:
-                    entry.state = fresh_state
+                replay_ops, fresh_state = _replay_events(processor, entry, thread_id, runtime.store)
+                if replay_ops:
+                    entry.surface_ops = {sid: list(ops) for sid, ops in replay_ops.items()}
+                    entry.surfaces = set(entry.surface_ops)
+                    replay_pending = True
+                    if fresh_state is not None:
+                        entry.state = fresh_state
             if entry is not None:
                 # После восстановления список поверхностей изменился — собираем
                 # сообщения заново, чтобы модель знала, что уже нарисовано.
@@ -558,10 +611,15 @@ async def _run(
                     len(outcome["text"]),
                     outcome["a2ui"],
                 )
-                all_payloads.extend(outcome.get("payloads") or [])
+                attempt_payloads = outcome.get("payloads") or []
+                all_payloads.extend(attempt_payloads)
+                for surface_id, operations in group_operations(attempt_payloads):
+                    run_ops.setdefault(surface_id, []).extend(operations)
                 if outcome.get("first_surface_at") and first_surface_at is None:
                     first_surface_at = outcome["first_surface_at"]
                 if outcome.get("approval"):
+                    for event in collect_activity_events():
+                        yield event
                     METRICS.inc("a2ui_run_errors_total")
                     yield _sse(RunErrorEvent(
                         message="Hermes просит подтверждение инструмента (approval) — диалога approve нет.",
@@ -583,6 +641,8 @@ async def _run(
                     if outcome["rejected"] and not outcome["a2ui"]:
                         # Блок так и не прошёл схему: по R5 это ошибка run, а не
                         # прикладное событие — клиент получает RUN_ERROR.
+                        for event in collect_activity_events():
+                            yield event
                         METRICS.inc("a2ui_run_errors_total")
                         yield _sse(
                             RunErrorEvent(
@@ -633,19 +693,28 @@ async def _run(
                 ):
                     yield event
                 last_text = last_text or note
+            for event in collect_activity_events():
+                yield event
+            if entry is not None:
+                entry.state = _parse_surface_ops(processor, entry.surface_ops)
     except HermesError as exc:
+        for event in collect_activity_events():
+            yield event
         log.error("thread %s: Hermes API %s: %s", thread_id, exc.status, exc.body[:300])
         METRICS.inc("a2ui_run_errors_total")
         yield _sse(RunErrorEvent(message=str(exc), code=f"hermes_{exc.status}"))
         return
     except Exception as exc:  # noqa: BLE001 — сервер не должен падать от одного run
+        for event in collect_activity_events():
+            yield event
         log.exception("thread %s: run упал", thread_id)
         METRICS.inc("a2ui_run_errors_total")
         yield _sse(RunErrorEvent(message=str(exc), code="run_failed"))
         return
 
-    if last_text or all_payloads:
-        runtime.store.save(thread_id, all_payloads, last_text)
+    payloads_to_store = stored_payloads()
+    if last_text or payloads_to_store:
+        runtime.store.save(thread_id, payloads_to_store, last_text)
     if first_surface_at is not None:
         METRICS.observe("a2ui_first_surface_seconds", first_surface_at - started)
     METRICS.observe("a2ui_run_seconds", time.monotonic() - started)

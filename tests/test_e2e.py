@@ -192,19 +192,55 @@ def test_invalid_block_reported_when_retry_fails(tmp_path):
         assert events[-1].get("type") == "RUN_ERROR"
 
 
+def _surface_activities(events: list[dict], surface_id: str) -> list[dict]:
+    return [
+        event
+        for event in _activities(events)
+        if event.get("activityType") == "a2ui-surface"
+        and event.get("messageId") == f"a2ui-surface-{surface_id}"
+    ]
+
+
 def test_surface_restored_from_store(tmp_path):
     with _servers("text_and_ui", str(tmp_path)) as base:
         first = _events(base, _body("thr_persist"))
         assert _activities(first)
     with _servers("update_only", str(tmp_path)) as base2:
         second = _events(base2, _body("thr_persist"))
-        operations = [
-            operation
-            for event in _activities(second)
-            for operation in (event.get("content") or {}).get("a2ui_operations", [])
-        ]
+        assert not any(e.get("type") == "RUN_ERROR" for e in second), second
+        activities = _surface_activities(second, "gallery-stats-card")
+        assert len(activities) == 1, activities
+        operations = (activities[0].get("content") or {}).get("a2ui_operations", [])
         kinds = [next(key for key in operation if key != "version") for operation in operations]
-        # Восстановление: поверхность создаётся заново, затем модель её обновляет.
-        assert "createSurface" in kinds, kinds
-        assert "updateDataModel" in kinds, kinds
+        assert kinds[0] == "deleteSurface", kinds
+        assert kinds[1] == "createSurface", kinds
+        assert kinds.count("deleteSurface") == 1, kinds
+        assert kinds.index("createSurface") < len(kinds) - 1
+        assert kinds[-1] == "updateDataModel", kinds
+        assert all(kinds.index("createSurface") < i for i, kind in enumerate(kinds) if kind.startswith("update")), kinds
         assert "a2ui_error" not in _customs(second), _customs(second)
+
+
+def test_repeat_surface_has_create_before_updates(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        for run_index in range(2):
+            events = _events(base, _body("thr_repeat"))
+            assert not any(e.get("type") == "RUN_ERROR" for e in events), (run_index, events)
+            activities = _surface_activities(events, "gallery-stats-card")
+            assert len(activities) == 1, (run_index, activities)
+            operations = (activities[0].get("content") or {}).get("a2ui_operations", [])
+            kinds = [next(key for key in operation if key != "version") for operation in operations]
+            assert kinds, (run_index, kinds)
+            if run_index == 0:
+                assert kinds[0] == "createSurface", kinds
+            else:
+                assert kinds[0] == "deleteSurface", kinds
+                assert kinds[1] == "createSurface", kinds
+                assert kinds.count("deleteSurface") == 1, kinds
+            create_index = kinds.index("createSurface")
+            assert all(
+                create_index < index
+                for index, kind in enumerate(kinds)
+                if kind in ("updateComponents", "updateDataModel")
+            ), kinds
+            assert events[-1].get("type") == "RUN_FINISHED"

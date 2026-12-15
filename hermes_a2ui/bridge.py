@@ -133,6 +133,7 @@ class _Thread:
     state: RendererState
     lock: asyncio.Lock
     surfaces: set[str] = field(default_factory=set)
+    surface_ops: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
 
 class ThreadRegistry:
@@ -366,63 +367,152 @@ def history_to_messages(agui_messages: list[Any], *, limit: int = 40) -> list[di
     return out
 
 
-def normalize_messages(payloads: list[dict[str, Any]], known: set[str]) -> list[dict[str, Any]]:
-    """Приводит поток A2UI-сообщений к самодостаточному виду.
+_OP_KEYS = ("createSurface", "updateComponents", "updateDataModel", "deleteSurface")
 
-    Модель часто обновляет поверхность, созданную в прошлом ответе (или в прошлой
-    сессии). Рендерер такой update без createSurface не примет, поэтому обновление
-    превращаем в создание. `known` — поверхности, уже показанные этому клиенту.
+
+def _op_kind(operation: dict[str, Any]) -> str | None:
+    for key in _OP_KEYS:
+        if isinstance(operation.get(key), dict):
+            return key
+    return None
+
+
+def _op_surface(operation: dict[str, Any]) -> str | None:
+    for key in _OP_KEYS:
+        body = operation.get(key)
+        if isinstance(body, dict):
+            surface_id = body.get("surfaceId")
+            return surface_id if isinstance(surface_id, str) else None
+    return None
+
+
+def _suffix_from_last_create(ops: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Операции поверхности от последнего createSurface до конца списка."""
+    for index in range(len(ops) - 1, -1, -1):
+        if _op_kind(ops[index]) == "createSurface":
+            return list(ops[index:])
+    return None
+
+
+def _version_of(ops: list[dict[str, Any]], default: str = "1.0") -> str:
+    for operation in ops:
+        version = operation.get("version")
+        if isinstance(version, str) and version:
+            return version
+    return default
+
+
+def canonicalize_surface_ops(
+    surface_id: str,
+    new_ops: list[dict[str, Any]],
+    existing_ops: list[dict[str, Any]] | None,
+    *,
+    catalog_id: str = CATALOG_ID,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Канонизирует операции одной поверхности для ACTIVITY_SNAPSHOT.
+
+    Знание клиента серверу не нужно: каждый run самодостаточен. Возвращает
+    `(activity_ops, updated_surface_ops)`:
+
+    * новая поверхность без createSurface получает синтезированный createSurface
+      (с components из updateComponents или без components для updateDataModel);
+    * существующая поверхность перед любыми новыми операциями получает
+      deleteSurface и полный прежний набор, чтобы клиент пересоздал её с нуля;
+    * createSurface никогда не подменяется на updateComponents.
     """
-    out: list[dict[str, Any]] = []
-    for message in payloads:
-        created = message.get("createSurface")
-        updated = message.get("updateComponents")
-        data = message.get("updateDataModel")
-        deleted = message.get("deleteSurface")
-        surface_id = None
-        if isinstance(created, dict):
-            surface_id = created.get("surfaceId")
-            if surface_id and surface_id in known:
-                # Поверхность уже есть у клиента: создание превращаем в обновление,
-                # иначе рендерер отвечает «Surface already exists».
-                out.append(
-                    {
-                        "version": message.get("version", "1.0"),
-                        "updateComponents": {
-                            "surfaceId": surface_id,
-                            "components": created.get("components") or [],
-                        },
-                    }
-                )
-            else:
-                if surface_id:
-                    known.add(surface_id)
-                out.append(message)
-        elif isinstance(updated, dict):
-            surface_id = updated.get("surfaceId")
-            if surface_id and surface_id not in known:
-                created_payload = {
+    existing = list(existing_ops or [])
+    version = _version_of(new_ops or existing)
+
+    if not new_ops:
+        # Пустой запрос на существующую поверхность — её повторный показ (replay).
+        if existing:
+            delete = {"version": _version_of(existing), "deleteSurface": {"surfaceId": surface_id}}
+            return [delete, *existing], existing
+        return [], None
+
+    first = _op_kind(new_ops[0])
+    if not existing:
+        if first == "createSurface":
+            updated = _suffix_from_last_create(new_ops)
+            return list(updated or []), updated
+        if first == "updateComponents":
+            body = new_ops[0]["updateComponents"]
+            created = {
+                "version": new_ops[0].get("version", version),
+                "createSurface": {
                     "surfaceId": surface_id,
-                    "catalogId": updated.get("catalogId") or CATALOG_ID,
-                    "components": updated.get("components") or [],
-                }
-                out.append({"version": message.get("version", "1.0"), "createSurface": created_payload})
-                known.add(surface_id)
-            else:
-                out.append(message)
-        elif isinstance(data, dict):
-            surface_id = data.get("surfaceId")
-            if surface_id in known:
-                out.append(message)
-            # иначе данных некуда класть — молча пропускаем
-        elif isinstance(deleted, dict):
-            surface_id = deleted.get("surfaceId")
-            if surface_id in known:
-                known.discard(surface_id)
-                out.append(message)
-        else:
-            out.append(message)
-    return out
+                    "catalogId": catalog_id,
+                    "components": body.get("components") or [],
+                },
+            }
+            updated = [created, *new_ops]
+            return list(updated), updated
+        if first == "updateDataModel":
+            # createSurface с пустым components парсер SDK отвергает
+            # (minItems: 1), поэтому components не указываем: поверхность
+            # создаётся пустой и сразу получает данные.
+            log.warning(
+                "surface %s: updateDataModel для неизвестной поверхности — "
+                "синтезирую createSurface с пустыми components",
+                surface_id,
+            )
+            created = {
+                "version": new_ops[0].get("version", version),
+                "createSurface": {"surfaceId": surface_id, "catalogId": catalog_id},
+            }
+            updated = [created, *new_ops]
+            return list(updated), updated
+        if first == "deleteSurface":
+            updated = _suffix_from_last_create(new_ops)
+            return list(new_ops), updated
+        return list(new_ops), None
+
+    # Поверхность уже известна серверу: клиент мог не знать о ней (новый
+    # клиент/рестарт), поэтому всегда отдаём полный жизненный цикл.
+    delete = {"version": version, "deleteSurface": {"surfaceId": surface_id}}
+    if first == "createSurface":
+        updated = _suffix_from_last_create(new_ops)
+        activity = [delete, *new_ops]
+        return activity, updated
+    if first in ("updateComponents", "updateDataModel"):
+        updated = [*existing, *new_ops]
+        activity = [delete, *existing, *new_ops]
+        return activity, updated
+    if first == "deleteSurface":
+        # Не дублируем deleteSurface, если он уже первый в новых операциях.
+        activity = list(new_ops)
+        updated = _suffix_from_last_create(new_ops)
+        return activity, updated
+    activity = [delete, *existing, *new_ops]
+    return activity, [*existing, *new_ops]
+
+
+def restore_surface_ops(payloads: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Восстанавливает канонические операции поверхностей из плоского списка.
+
+    Порядок поверхностей — по первому появлению. Для каждой берётся суффикс от
+    последнего createSurface; обновления без createSurface пропускаются с
+    предупреждением.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        surface_id = _op_surface(payload)
+        if not surface_id:
+            continue
+        grouped.setdefault(surface_id, []).append(payload)
+    restored: dict[str, list[dict[str, Any]]] = {}
+    for surface_id, ops in grouped.items():
+        suffix = _suffix_from_last_create(ops)
+        if suffix is None:
+            log.warning(
+                "surface %s: сохранённые операции без createSurface пропущены",
+                surface_id,
+            )
+            continue
+        restored[surface_id] = suffix
+    return restored
 
 
 def build_hermes_messages(

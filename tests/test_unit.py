@@ -187,3 +187,152 @@ def test_resolve_thread_by_client(monkeypatch):
     monkeypatch.setattr(main, "THREAD_KEY_MODE", "client")
     assert main.resolve_thread("thr_1", "secret") == "thr_1"
     assert main.resolve_thread("", None) == "anon"
+
+
+def _op_kind(operation: dict) -> str:
+    return next(key for key in operation if key != "version")
+
+
+def test_canonicalize_new_surface_update_components_prepends_create():
+    from hermes_a2ui.bridge import canonicalize_surface_ops
+
+    update = {
+        "version": "1.0",
+        "updateComponents": {
+            "surfaceId": "s1",
+            "components": [{"id": "root", "component": "Text", "text": "hi"}],
+        },
+    }
+    activity, updated = canonicalize_surface_ops("s1", [update], None)
+    assert [_op_kind(op) for op in activity] == ["createSurface", "updateComponents"]
+    created = activity[0]["createSurface"]
+    assert created["surfaceId"] == "s1"
+    assert created["catalogId"] == CATALOG_ID
+    assert created["components"] == update["updateComponents"]["components"]
+    assert updated == activity
+
+
+def test_canonicalize_new_surface_update_data_model_warns_and_keeps_op(caplog):
+    import logging
+
+    from hermes_a2ui.bridge import canonicalize_surface_ops
+
+    update = {
+        "version": "1.0",
+        "updateDataModel": {"surfaceId": "s2", "path": "/title", "value": "x"},
+    }
+    with caplog.at_level(logging.WARNING, logger="a2ui.bridge"):
+        activity, updated = canonicalize_surface_ops("s2", [update], None)
+    assert [_op_kind(op) for op in activity] == ["createSurface", "updateDataModel"]
+    created = activity[0]["createSurface"]
+    assert created["surfaceId"] == "s2"
+    assert created["catalogId"] == CATALOG_ID
+    assert "components" not in created
+    assert activity[1] == update
+    assert updated == activity
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+
+def test_canonicalize_existing_surface_update_data_model_full_lifecycle():
+    from hermes_a2ui.bridge import canonicalize_surface_ops
+
+    existing = [
+        {"version": "1.0", "createSurface": {"surfaceId": "s1", "catalogId": CATALOG_ID}},
+        {
+            "version": "1.0",
+            "updateDataModel": {"surfaceId": "s1", "path": "/title", "value": "old"},
+        },
+    ]
+    new_op = {
+        "version": "1.0",
+        "updateDataModel": {"surfaceId": "s1", "path": "/title", "value": "new"},
+    }
+    activity, updated = canonicalize_surface_ops("s1", [new_op], existing)
+    assert [_op_kind(op) for op in activity] == [
+        "deleteSurface",
+        "createSurface",
+        "updateDataModel",
+        "updateDataModel",
+    ]
+    assert activity[0]["deleteSurface"]["surfaceId"] == "s1"
+    assert updated == existing + [new_op]
+
+
+def test_canonicalize_existing_surface_create_surface_never_substituted():
+    from hermes_a2ui.bridge import canonicalize_surface_ops
+
+    existing = [{"version": "1.0", "createSurface": {"surfaceId": "s1", "catalogId": CATALOG_ID}}]
+    new_ops = [
+        {
+            "version": "1.0",
+            "createSurface": {"surfaceId": "s1", "catalogId": CATALOG_ID},
+        },
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "s1",
+                "components": [{"id": "root", "component": "Text", "text": "x"}],
+            },
+        },
+    ]
+    activity, updated = canonicalize_surface_ops("s1", new_ops, existing)
+    kinds = [_op_kind(op) for op in activity]
+    assert kinds == ["deleteSurface", "createSurface", "updateComponents"]
+    assert "updateComponents" not in kinds[:2]
+    assert updated == new_ops
+
+
+def test_canonicalize_existing_surface_delete_and_create_single_delete():
+    from hermes_a2ui.bridge import canonicalize_surface_ops
+
+    existing = [{"version": "1.0", "createSurface": {"surfaceId": "s1", "catalogId": CATALOG_ID}}]
+    new_ops = [
+        {"version": "1.0", "deleteSurface": {"surfaceId": "s1"}},
+        {"version": "1.0", "createSurface": {"surfaceId": "s1", "catalogId": CATALOG_ID}},
+        {
+            "version": "1.0",
+            "updateDataModel": {"surfaceId": "s1", "path": "/x", "value": 1},
+        },
+    ]
+    activity, updated = canonicalize_surface_ops("s1", new_ops, existing)
+    kinds = [_op_kind(op) for op in activity]
+    assert kinds == ["deleteSurface", "createSurface", "updateDataModel"]
+    assert kinds.count("deleteSurface") == 1
+    assert updated == new_ops[1:]
+
+
+def test_canonicalize_replay_only_existing_surface():
+    from hermes_a2ui.bridge import canonicalize_surface_ops
+
+    existing = [
+        {"version": "1.0", "createSurface": {"surfaceId": "s1", "catalogId": CATALOG_ID}},
+        {
+            "version": "1.0",
+            "updateDataModel": {"surfaceId": "s1", "path": "/x", "value": 1},
+        },
+    ]
+    activity, updated = canonicalize_surface_ops("s1", [], existing)
+    assert [_op_kind(op) for op in activity] == ["deleteSurface", "createSurface", "updateDataModel"]
+    assert updated == existing
+
+
+def test_restore_surface_ops_suffix_and_orphan_warning(caplog):
+    import logging
+
+    from hermes_a2ui.bridge import restore_surface_ops
+
+    payloads = [
+        {"version": "1.0", "updateDataModel": {"surfaceId": "orphan", "path": "/x", "value": 1}},
+        {"version": "1.0", "createSurface": {"surfaceId": "a", "catalogId": CATALOG_ID}},
+        {"version": "1.0", "updateComponents": {"surfaceId": "a", "components": [{"id": "root"}]}},
+        {"version": "1.0", "createSurface": {"surfaceId": "a", "catalogId": CATALOG_ID}},
+        {"version": "1.0", "updateDataModel": {"surfaceId": "a", "path": "/x", "value": 2}},
+        {"version": "1.0", "createSurface": {"surfaceId": "b", "catalogId": CATALOG_ID}},
+    ]
+    with caplog.at_level(logging.WARNING, logger="a2ui.bridge"):
+        restored = restore_surface_ops(payloads)
+    assert list(restored) == ["a", "b"]
+    assert [_op_kind(op) for op in restored["a"]] == ["createSurface", "updateDataModel"]
+    assert [_op_kind(op) for op in restored["b"]] == ["createSurface"]
+    assert "orphan" not in restored
+    assert any("orphan" in record.getMessage() for record in caplog.records)
