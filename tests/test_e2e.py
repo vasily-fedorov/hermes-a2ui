@@ -40,7 +40,7 @@ def _wait(url: str, timeout: float = 25.0) -> None:
 
 
 @contextmanager
-def _servers(mock_mode: str, state_dir: str):
+def _servers(mock_mode: str, state_dir: str, *, token: str = "", hermes_key: str = "testkey"):
     hermes_port = _free_port()
     adapter_port = _free_port()
     mock = subprocess.Popen(
@@ -54,8 +54,8 @@ def _servers(mock_mode: str, state_dir: str):
         env={
             **os.environ,
             "HERMES_API_URL": f"http://127.0.0.1:{hermes_port}",
-            "HERMES_API_KEY": "testkey",
-            "A2UI_TOKEN": "",
+            "HERMES_API_KEY": hermes_key,
+            "A2UI_TOKEN": token,
             "A2UI_RETRY": "1",
             "A2UI_STATE_DIR": state_dir,
             "LOG_LEVEL": "WARNING",
@@ -286,6 +286,7 @@ def test_invalid_body_http_400(tmp_path):
             assert "error" in payload, payload
             assert fragment in payload["error"], payload
             assert "data:" not in response.text
+            assert "invalid_request" not in response.text
 
 
 def test_wrong_content_type_415(tmp_path):
@@ -314,3 +315,64 @@ def test_accept_absent_allowed(tmp_path):
         response = _post_raw(base, json.dumps(_body("thr_no_accept")), headers)
         assert response.status_code == 200, (response.status_code, response.text[:300])
         assert response.headers.get("content-type", "").startswith("text/event-stream")
+
+
+def test_approval_required(tmp_path):
+    with _servers("approval", str(tmp_path)) as base:
+        events = _events(base, _body("thr_approval"))
+        errors = [e for e in events if e.get("type") == "RUN_ERROR"]
+        assert errors, [e.get("type") for e in events]
+        assert errors[-1].get("code") == "approval_required", errors
+        assert not any(e.get("type") == "RUN_FINISHED" for e in events), [e.get("type") for e in events]
+
+
+def test_single_mode_401(tmp_path):
+    with _servers("text_and_ui", str(tmp_path), token="secret") as base:
+        body = _body("thr_auth")
+        base_headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        for auth in (None, "Bearer wrong"):
+            headers = dict(base_headers)
+            if auth:
+                headers["Authorization"] = auth
+            response = _post_raw(base, json.dumps(body), headers)
+            assert response.status_code == 401, (auth, response.status_code, response.text[:300])
+            content_type = response.headers.get("content-type", "")
+            assert "text/event-stream" not in content_type, content_type
+            assert "application/json" in content_type, content_type
+            assert "error" in response.json() or "detail" in response.json(), response.text
+            assert "data:" not in response.text
+
+        headers = {**base_headers, "Authorization": "Bearer secret"}
+        response = _post_raw(base, json.dumps(body), headers)
+        assert response.status_code == 200, (response.status_code, response.text[:300])
+        assert response.headers.get("content-type", "").startswith("text/event-stream")
+        events = [
+            json.loads(line[5:].strip())
+            for line in response.text.splitlines()
+            if line.startswith("data:")
+        ]
+        types = [event.get("type") for event in events]
+        assert "RUN_STARTED" in types, types
+        assert "RUN_FINISHED" in types, types
+
+
+def test_text_and_surface_same_run(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        events = _events(base, _body("thr_text_surface"))
+        text = "".join(e.get("delta", "") for e in events if e.get("type") == "TEXT_MESSAGE_CONTENT")
+        assert text.strip(), text
+        surfaces = [e for e in _activities(events) if e.get("activityType") == "a2ui-surface"]
+        assert surfaces, [e.get("type") for e in events]
+        operations = (surfaces[0].get("content") or {}).get("a2ui_operations")
+        assert isinstance(operations, list) and operations, operations
+        assert not any(e.get("type") == "RUN_ERROR" for e in events), events
+        assert events[-1].get("type") == "RUN_FINISHED"
+
+
+def test_hermes_error_code(tmp_path):
+    with _servers("text_and_ui", str(tmp_path), hermes_key="wrong") as base:
+        events = _events(base, _body("thr_hermes_error"))
+        errors = [e for e in events if e.get("type") == "RUN_ERROR"]
+        assert errors, [e.get("type") for e in events]
+        assert errors[-1].get("code") == "hermes_401", errors
+        assert not any(e.get("type") == "RUN_FINISHED" for e in events), [e.get("type") for e in events]

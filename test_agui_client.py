@@ -1,9 +1,9 @@
 """Тестовый AG-UI клиент: отправляет RunAgentInput и печатает поток событий.
 
-Проверяет порядок событий и валидность A2UI-сообщений по нашей схеме:
+Проверяет порядок событий и валидность A2UI-операций по нашей схеме:
 
   RUN_STARTED -> [TEXT_MESSAGE_START -> TEXT_MESSAGE_CONTENT* -> TEXT_MESSAGE_END]
-              -> CUSTOM(name="a2ui") * N -> RUN_FINISHED
+              -> ACTIVITY_SNAPSHOT(activityType="a2ui-surface") с a2ui_operations -> RUN_FINISHED
 
 Код возврата 0 — поток корректен, 1 — нет.
 
@@ -143,9 +143,17 @@ def main() -> int:
     print(f"activities: {activities}")
     print(f"A2UI-сообщений: {len(a2ui_messages)}; типы: {[list(m.keys() - {'version'}) for m in a2ui_messages]}")
     if a2ui_messages:
-        first = a2ui_messages[0]
-        if "createSurface" not in first:
-            errors.append("первое A2UI-сообщение не createSurface")
+        kinds = [next((key for key in message if key != "version"), "") for message in a2ui_messages]
+        first_kind = kinds[0]
+        if first_kind == "createSurface":
+            pass
+        elif first_kind == "deleteSurface" and len(kinds) > 1 and kinds[1] == "createSurface":
+            pass
+        else:
+            errors.append(
+                f"первое A2UI-сообщение {first_kind!r}, ожидалось createSurface "
+                "или deleteSurface -> createSurface"
+            )
     if errors:
         print("ОШИБКИ:")
         for error in errors:
