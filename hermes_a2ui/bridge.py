@@ -216,7 +216,7 @@ def action_to_text(forwarded_props: Any) -> str | None:
             action = nested
         else:
             action = raw_action
-            log.info("действие в legacy-форме a2uiAction без userAction")
+            log.warning("действие в legacy-форме a2uiAction без userAction")
     if action is None:
         action = forwarded_props.get("userAction") or forwarded_props.get("action")
     if not isinstance(action, dict) or not action:

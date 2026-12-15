@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from hermes_a2ui.bridge import (
@@ -98,6 +100,23 @@ def test_action_to_text_canonical_user_action():
     assert "order_submit" in text
     assert "surfaceId: order_form" in text
     assert "Ромашка" in text
+
+
+def test_action_to_text_flat_legacy_logs_warning(caplog):
+    with caplog.at_level(logging.WARNING, logger="a2ui.bridge"):
+        text = action_to_text({"a2uiAction": {"name": "submit", "surfaceId": "main"}})
+    assert text is not None
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert not any(r.levelno == logging.INFO for r in caplog.records)
+
+
+def test_action_to_text_canonical_no_warning(caplog):
+    with caplog.at_level(logging.WARNING, logger="a2ui.bridge"):
+        text = action_to_text(
+            {"a2uiAction": {"userAction": {"name": "submit", "surfaceId": "main"}}}
+        )
+    assert text is not None
+    assert not any(r.levelno == logging.WARNING for r in caplog.records)
 
 
 def test_group_operations_one_group_per_surface():
