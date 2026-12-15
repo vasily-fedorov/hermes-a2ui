@@ -138,29 +138,10 @@ export function App() {
     return processor;
   }, []);
 
-  // Модель может обновлять поверхность, созданную в прошлом ответе: на новом экране
-  // её ещё нет. Тогда обновление превращаем в создание — иначе рендерер ругается
-  // «Surface not found».
+  // Сервер присылает валидный жизненный цикл поверхности, клиент применяет
+  // операции как есть и не чинит поток локально.
   const applyA2ui = useCallback((processor: MessageProcessor<any>, message: any) => {
-    const update = message?.updateComponents;
-    const data = message?.updateDataModel;
-    const target = update?.surfaceId || data?.surfaceId;
-    const exists = target ? processor.model.surfacesMap.has(target) : true;
     try {
-      if (update && !exists) {
-        processor.processMessages([
-          {
-            version: message.version,
-            createSurface: {
-              surfaceId: update.surfaceId,
-              catalogId: CATALOG_ID,
-              components: update.components,
-            },
-          },
-        ]);
-        return;
-      }
-      if (data && !exists) return; // данным некуда лечь — поверхность не создана
       processor.processMessages([message]);
     } catch (err) {
       console.warn('A2UI-сообщение отклонено рендерером', message, err);
