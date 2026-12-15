@@ -1,6 +1,6 @@
 """E2E на моке: мок Hermes + адаптер + тестовый клиент.
 
-Проверяет порядок событий RUN_STARTED -> TEXT_* / CUSTOM(a2ui) -> RUN_FINISHED,
+Проверяет порядок событий RUN_STARTED -> TEXT_* / ACTIVITY_SNAPSHOT(a2ui-surface) -> RUN_FINISHED,
 автоповтор после отклонённого блока и восстановление surface из хранилища.
 """
 
@@ -244,3 +244,73 @@ def test_repeat_surface_has_create_before_updates(tmp_path):
                 if kind in ("updateComponents", "updateDataModel")
             ), kinds
             assert events[-1].get("type") == "RUN_FINISHED"
+
+def _post_raw(base: str, content: str | bytes, headers: dict[str, str]) -> httpx.Response:
+    return httpx.post(base + "/awp", content=content, headers=headers, timeout=30)
+
+
+def test_headers_ok_streams_sse(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        body = _body("thr_headers_ok")
+        headers = {"Content-Type": "application/json; charset=utf-8", "Accept": "text/event-stream"}
+        response = _post_raw(base, json.dumps(body), headers)
+        assert response.status_code == 200, (response.status_code, response.text[:300])
+        assert response.headers.get("content-type", "").startswith("text/event-stream")
+        events = [
+            json.loads(line[5:].strip())
+            for line in response.text.splitlines()
+            if line.startswith("data:")
+        ]
+        types = [event.get("type") for event in events]
+        assert "RUN_STARTED" in types, types
+        assert "RUN_FINISHED" in types, types
+
+
+def test_invalid_body_http_400(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        cases = [
+            ("{bad json", "тело не JSON"),
+            ("[]", "объектом RunAgentInput"),
+            (json.dumps({"threadId": "t", "runId": "r"}), "не прошёл валидацию"),
+            (
+                json.dumps({"threadId": "t", "runId": "r", "messages": "bad"}),
+                "не прошёл валидацию",
+            ),
+        ]
+        for content, fragment in cases:
+            response = _post_raw(base, content, headers)
+            assert response.status_code == 400, (content, response.status_code, response.text[:300])
+            assert "text/event-stream" not in response.headers.get("content-type", "")
+            payload = response.json()
+            assert "error" in payload, payload
+            assert fragment in payload["error"], payload
+            assert "data:" not in response.text
+
+
+def test_wrong_content_type_415(tmp_path):
+    with _servers("text_only", str(tmp_path)) as base:
+        headers = {"Content-Type": "text/plain", "Accept": "text/event-stream"}
+        response = _post_raw(base, json.dumps(_body("thr_ct")), headers)
+        assert response.status_code == 415, (response.status_code, response.text[:300])
+        assert "text/event-stream" not in response.headers.get("content-type", "")
+        assert response.json() == {"error": "Content-Type должен быть application/json"}
+        assert "data:" not in response.text
+
+
+def test_wrong_accept_406(tmp_path):
+    with _servers("text_only", str(tmp_path)) as base:
+        headers = {"Content-Type": "application/json", "Accept": "text/html"}
+        response = _post_raw(base, json.dumps(_body("thr_accept")), headers)
+        assert response.status_code == 406, (response.status_code, response.text[:300])
+        assert "text/event-stream" not in response.headers.get("content-type", "")
+        assert response.json() == {"error": "Accept должен допускать text/event-stream"}
+        assert "data:" not in response.text
+
+
+def test_accept_absent_allowed(tmp_path):
+    with _servers("text_and_ui", str(tmp_path)) as base:
+        headers = {"Content-Type": "application/json"}
+        response = _post_raw(base, json.dumps(_body("thr_no_accept")), headers)
+        assert response.status_code == 200, (response.status_code, response.text[:300])
+        assert response.headers.get("content-type", "").startswith("text/event-stream")

@@ -32,7 +32,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from ag_ui.core import (
@@ -141,14 +141,6 @@ def _extract_token(authorization: str | None) -> str | None:
         return None
     parts = authorization.split()
     return parts[-1] if parts else None
-
-
-def _check_token(authorization: str | None) -> None:
-    # Оставлено для совместимости: одиночный режим и старые тесты.
-    if not A2UI_TOKEN:
-        return
-    if _extract_token(authorization) != A2UI_TOKEN:
-        raise HTTPException(status_code=401, detail="invalid token")
 
 
 def _sse(event: Any) -> str:
@@ -456,6 +448,7 @@ def _replay_events(
 
 async def _run(
     raw: dict[str, Any],
+    run_input: RunAgentInput,
     token: str | None = None,
     agent: AgentConfig | None = None,
 ) -> AsyncIterator[str]:
@@ -465,13 +458,6 @@ async def _run(
         agent = AGENTS.get("default") or next(iter(AGENTS.values()))
     runtime = runtime_for(agent)
     labels = {"agent": agent.id}
-    try:
-        run_input = RunAgentInput.model_validate(raw)
-    except ValidationError as exc:
-        log.warning("агент %s: битый RunAgentInput: %s", agent.id, exc.errors()[:2])
-        yield _sse(RunErrorEvent(message=f"RunAgentInput не прошёл валидацию: {exc.errors()[:2]}", code="invalid_request"))
-        return
-
     run_id = run_input.run_id
     thread_id = resolve_thread(run_input.thread_id, token)
     yield _sse(RunStartedEvent(thread_id=thread_id, run_id=run_id))
@@ -725,21 +711,49 @@ async def _endpoint(
     request: Request,
     authorization: str | None,
     agent_id: str | None = None,
-) -> StreamingResponse:
+) -> Response:
     token = _extract_token(authorization)
     agent = agent_for_token(AGENTS, token)
     if agent is None:
         raise HTTPException(status_code=401, detail="invalid token")
     if agent_id and agent.id != agent_id:
         raise HTTPException(status_code=403, detail="токен не принадлежит этому агенту")
+    content_type = request.headers.get("content-type", "")
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        return JSONResponse(
+            status_code=415,
+            content={"error": "Content-Type должен быть application/json"},
+        )
+    accept = request.headers.get("accept")
+    if accept is not None:
+        ranges = [part.split(";", 1)[0].strip().lower() for part in accept.split(",")]
+        if "text/event-stream" not in ranges and "*/*" not in ranges:
+            return JSONResponse(
+                status_code=406,
+                content={"error": "Accept должен допускать text/event-stream"},
+            )
     try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=400, detail=f"тело не JSON: {exc}") from exc
+        body = json.loads(await request.body())
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"тело не JSON: {exc}"},
+        )
     if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="тело должно быть объектом RunAgentInput")
+        return JSONResponse(
+            status_code=400,
+            content={"error": "тело должно быть объектом RunAgentInput"},
+        )
+    try:
+        run_input = RunAgentInput.model_validate(body)
+    except ValidationError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"RunAgentInput не прошёл валидацию: {exc.errors()[:2]}"},
+        )
     return StreamingResponse(
-        _run(body, token, agent),
+        _run(body, run_input, token, agent),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
