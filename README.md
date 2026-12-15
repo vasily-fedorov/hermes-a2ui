@@ -132,6 +132,8 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python -m 
 ## API
 
 `POST /awp` (alias `/ag-ui`), `Authorization: Bearer $A2UI_TOKEN` — если токен задан.
+Заголовки: `Content-Type: application/json`, `Accept: text/event-stream` → 200 SSE;
+неверный `Content-Type` → 415 JSON, недопустимый `Accept` → 406 JSON (до открытия потока).
 
 ```jsonc
 {
@@ -183,7 +185,10 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python -m 
 | `ACTIVITY_SNAPSHOT{activityType:"hermes-progress", content:{tool,label,status}}` | агент пошёл в инструмент (показывать статусом) |
 | `ACTIVITY_SNAPSHOT{activityType:"hermes-status", content:{text}}` | служебный статус Hermes |
 | `TOOL_CALL_START/ARGS/END` | обычные вызовы инструментов |
-| `RUN_ERROR` | ошибка: `a2ui_invalid_block` (блок не прошёл схему после повтора), `approval_required`, `hermes_401`, битый ввод |
+| `RUN_ERROR` | ошибка после открытия SSE: `a2ui_invalid_block` (блок не прошёл схему после повтора), `approval_required`, `hermes_401` |
+
+Невалидный JSON или `RunAgentInput` — это HTTP 400 JSON `{"error": ...}` до открытия SSE,
+`RUN_ERROR` для них не шлётся.
 
 `CUSTOM`-события адаптер не отправляет вообще: всё, что не текст, — activity или ошибка.
 
@@ -192,10 +197,12 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python -m 
 1. **Автоповтор.** Если модель выдала блок, схема его отклонила и валидного интерфейса
    в ответе не было — адаптер один раз переспрашивает агента с текстом ошибки
    («ссылки children указывают на несуществующие id», «JSON неполный»). Выключается `A2UI_RETRY=0`.
-2. **Персистентность surface.** Последние ответы по каждому `threadId` пишутся в
-   `A2UI_STATE_DIR` (5 штук на поток, до 300 потоков, 14 дней). После рестарта адаптера
-   состояние восстанавливается прогоном сохранённых ответов через тот же парсер, а клиент
-   получает `a2ui_reset` и сообщения `a2ui` заново. Файлы локальные, в контейнере.
+2. **Персистентность surface.** Канонические операции поверхностей потока пишутся в
+   `A2UI_STATE_DIR` (до 200 операций на поток, до 300 потоков, 14 дней). После рестарта
+   адаптера состояние восстанавливается прогоном сохранённых операций через тот же парсер;
+   клиент получает в `ACTIVITY_SNAPSHOT(activityType="a2ui-surface")` массив операций
+   `deleteSurface → createSurface → updates` (одна activity на поверхность, `replace: true`).
+   Файлы локальные, в контейнере.
 3. **Метрики.** `GET /metrics` в формате Prometheus: `a2ui_runs_total`,
    `a2ui_run_errors_total`, `a2ui_a2ui_messages_total`, `a2ui_rejected_total`,
    `a2ui_retries_total`, `a2ui_replay_total`, суммы `a2ui_first_surface_seconds`
@@ -209,9 +216,10 @@ HERMES_API_URL=http://127.0.0.1:8643 HERMES_API_KEY=testkey .venv/bin/python -m 
 Каждый вопрос — новый экран: клиент хранит вопрос, текст ответа и список A2UI-сообщений,
 поэтому «← назад» и «вперёд →» листают прошлые ответы. Протокол A2UI не нарушается:
 на экран свой `MessageProcessor`, `surfaceId` живёт в его пределах, сервер о навигации
-не знает. Перед каждым запуском сервер присылает сохранённые сообщения (`a2uiReplay`),
-клиент очищает экран (`a2ui_reset`) и строит текущее состояние заново — так модель,
-которая обновляет уже существующую поверхность, попадает в готовый интерфейс.
+не знает. Перед каждым запуском сервер присылает сохранённые поверхности (`a2uiReplay`) в
+`ACTIVITY_SNAPSHOT`: массив `deleteSurface → createSurface → updates`, `replace: true`,
+одна activity на поверхность — клиент строит текущее состояние заново из этого массива.
+Так модель, которая обновляет уже существующую поверхность, попадает в готовый интерфейс.
 
 ## Доступ
 
@@ -257,6 +265,10 @@ a2ui-project) работает по **A2A**, не по AG-UI: как готов�
 7. Ключ Hermes называется `API_SERVER_KEY` (в `~/.hermes/.env`), не `HERMES_API_KEY`.
 8. Поток Hermes несёт `tool_calls`, reasoning, status и `__approval__`. Диалога
    approve в MVP нет: пришёл запрос подтверждения — отдаём `RUN_ERROR approval_required`.
+9. `deleteSurface` по неизвестному `surfaceId` принимается официальным SDK
+   (`a2ui-agent-sdk`) и `@a2ui/web_core@0.18.0`, поэтому replay с `deleteSurface →
+   createSurface` безопасен и для свежего клиента. Сервер канонизирует жизненный цикл
+   поверхности сам, не полагаясь на память клиента.
 
 ## Сессии
 
@@ -276,6 +288,13 @@ a2ui-project) работает по **A2A**, не по AG-UI: как готов�
    нужен отдельный профиль без памяти.
 5. При `A2UI_THREAD_KEY=client` каждый новый `threadId` создаёт сессию в Hermes;
    с ключом по токену сессия одна на токен.
+
+## Известные ограничения
+
+- Поддержка только A2UI v1.0 (v0.8/v0.9 не генерируются намеренно).
+- `ACTIVITY_DELTA` не поддержан (ТЗ: «если понадобятся»).
+- `messageId` без суффиксов вложенных генераций (у middleware — с суффиксами).
+- `state`/`context`/`tools` из `RunAgentInput` не используются.
 
 ## Границы MVP
 

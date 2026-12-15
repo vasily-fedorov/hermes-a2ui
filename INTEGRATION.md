@@ -60,10 +60,15 @@ Accept: text/event-stream
 | `ACTIVITY_SNAPSHOT{activityType:"hermes-status", content:{text}}` | служебный статус Hermes |
 | `TOOL_CALL_START/ARGS/END` | обычные вызовы инструментов |
 | `RUN_FINISHED` | закрыть сообщение |
-| `RUN_ERROR{code,message}` | показать ошибку: `a2ui_invalid_block`, `approval_required`, `hermes_401`, `invalid_request` |
+| `RUN_ERROR{code,message}` | показать ошибку после открытия SSE: `a2ui_invalid_block`, `approval_required`, `hermes_401` |
+
+Невалидный JSON или `RunAgentInput` — HTTP 400 JSON `{"error": ...}` до открытия SSE;
+неверный `Content-Type` — 415 JSON, недопустимый `Accept` — 406 JSON (тоже до SSE).
 
 `CUSTOM` не отправляется. Восстановление поверхностей после перезагрузки — `deleteSurface`
-первой операцией в activity, отдельного сигнала «очисти всё» нет.
+→ `createSurface` (и далее обновления) в `ACTIVITY_SNAPSHOT` (`replace: true`), отдельного
+сигнала «очисти всё» нет; `deleteSurface` по неизвестному `surfaceId` допустим для
+свежего клиента.
 
 `messageId` activity стабилен для поверхности (`a2ui-surface-<surfaceId>`), поэтому
 обновления одной поверхности приходят под одним и тем же `messageId`.
@@ -163,15 +168,21 @@ with httpx.stream("POST", "http://127.0.0.1:8090/awp", json=body,
 
 1. **Один запуск на поток.** Запросы к Hermes сериализуются: второй `POST` с тем же
    `threadId` ждёт завершения первого.
-2. **Состояние поверхностей** живёт в памяти сервера и в `A2UI_STATE_DIR`; после
-   рестарта клиент получает `a2ui_reset` и восстановленные `a2ui`.
+2. **Состояние поверхностей** живёт в памяти сервера и в `A2UI_STATE_DIR` (до 200 операций
+   на поток, до 300 потоков, 14 дней); после рестарта клиент получает в
+   `ACTIVITY_SNAPSHOT` массив `deleteSurface → createSurface → updates`. На повторный
+   запрос того же `threadId` — то же самое: одна activity на поверхность, `replace: true`.
 3. **История** — в сессии Hermes. По умолчанию ключ считается по токену: все клиенты
    с одним токеном попадают в один диалог, перезагрузка страницы его не сбрасывает.
    Реальный ключ приходит в `RUN_STARTED.threadId`. Из тела берётся только последнее
    сообщение; `A2UI_THREAD_KEY=client` — если нужна сессия на каждый `threadId`.
    Чтобы вернуть поверхности после перезагрузки страницы, клиент шлёт
-   `forwardedProps.a2uiReplay: true` — сервер ответит `a2ui_reset` и заново отдаст
-   сохранённые поверхности в `ACTIVITY_SNAPSHOT`.
-4. **Токен один на сервер.** Отдельные токены под клиентов пока не заведены.
+   `forwardedProps.a2uiReplay: true` — сервер заново отдаст сохранённые поверхности
+   в `ACTIVITY_SNAPSHOT` (`deleteSurface → createSurface → updates`, без отдельных
+   сообщений очистки).
+4. **Несколько агентов.** Один процесс обслуживает N Hermes-агентов по `agents.yaml`
+   (у каждого `id`, `url`, `api_key`/`env_file` и `token`). Токен клиента определяет
+   агента: неизвестный/чужой токен — 401, чужой путь `/a/<id>/…` — 403. Без
+   `--agents-file` — прежний одиночный режим с одним `A2UI_TOKEN`.
 5. **Таймауты.** Тишина до 8 секунд закрывается `: ping`; долгие инструменты дают
    `tool_progress`, а не разрыв.

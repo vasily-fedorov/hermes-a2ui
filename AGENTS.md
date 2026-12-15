@@ -34,19 +34,24 @@ cp .env.example .env
 4. `createSurface` с `components` и `dataModel` внутри — валидный v1.0, не «починить».
 5. Порт 8642 — собственный API Hermes, не занимать. Адаптер — 8090 (8080 занят).
 6. Эндпоинт `/awp` отдаёт SSE; не буферизовать (`X-Accel-Buffering: no`).
+7. Жизненный цикл поверхности канонизирует сервер, а не клиент: на повторный запрос и
+   replay идёт `deleteSurface → createSurface → updates`; не полагаться на знание клиента
+   о существующих поверхностях (`known`-множества в нормализации быть не должно).
 
 ## Тесты
 
 `tests/test_unit.py` — разбор capabilities, история, действие виджета.
 `tests/test_store.py` — хранилище потоков и метрики.
-`tests/test_e2e.py` — мок Hermes + адаптер: порядок `RUN_STARTED → TEXT_* / CUSTOM(a2ui)
-→ RUN_FINISHED`, автоповтор после отклонённого блока, восстановление surface после рестарта.
+`tests/test_e2e.py` — мок Hermes + адаптер: порядок `RUN_STARTED → TEXT_* /
+ACTIVITY_SNAPSHOT(a2ui-surface) → RUN_FINISHED`, автоповтор после отклонённого блока,
+восстановление surface после рестарта (`deleteSurface → createSurface → updates`).
 
 ## Надёжность (v0.2)
 
 1. `A2UI_RETRY=1` — один автоповтор с текстом ошибки валидатора, если интерфейс не собрался.
-2. `A2UI_STATE_DIR` — последние 5 ответов на поток; после рестарта состояние восстанавливается
-   через тот же парсер, клиенту уходит `a2ui_reset` и сообщения `a2ui` заново.
+2. `A2UI_STATE_DIR` — до 200 операций на поток, до 300 потоков, 14 дней (`store.py`);
+   после рестарта состояние восстанавливается через тот же парсер, клиенту в
+   `ACTIVITY_SNAPSHOT(a2ui-surface)` уходит `deleteSurface → createSurface → updates`.
 3. `GET /metrics` — Prometheus: запуски, ошибки, отклонённые блоки, ретраи, время до первой surface.
 
 ## Несколько агентов и контейнер
